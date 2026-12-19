@@ -1,0 +1,218 @@
+name: k-linux
+
+on:
+  push:
+    branches:
+      - k/stable
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TARGET: x86_64-unknown-linux-gnu
+  ARTIFACT: concord-k-linux-amd64
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Linux amd64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: ./.github/actions/go
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ env.TARGET }}
+          save-if: ${{ github.ref == 'refs/heads/k/stable' }}
+
+      - name: Install CA certificates
+        uses: ./.github/actions/ca-bundle
+
+      - name: Show pinned toolchains
+        run: |
+          go version
+          rustc --version
+          cargo --version
+
+      - name: Build Linux dist
+        env:
+          DIST_DIR: ${{ runner.temp }}/concord-k-dist
+        run: |
+          cargo run --locked --target "$TARGET" -p xtask -- dist --target "$TARGET" --out "$DIST_DIR"
+
+      - name: Validate dist manifest
+        env:
+          DIST_DIR: ${{ runner.temp }}/concord-k-dist
+        run: |
+          manifest="$DIST_DIR/dist.json"
+          jq -e --arg target "$TARGET" '
+            .schema == 1 and .target == $target and
+            .core.file == "concord" and .tsnet.file == "libconcord_tsnet.so" and
+            .tsnet.pinned == true
+          ' "$manifest" >/dev/null
+          for component in core tsnet; do
+            file=$(jq -r ".${component}.file" "$manifest")
+            hash=$(jq -r ".${component}.sha256" "$manifest")
+            echo "$hash  $DIST_DIR/$file" | sha256sum -c -
+          done
+
+      - name: Package
+        env:
+          DIST_DIR: ${{ runner.temp }}/concord-k-dist
+          PKG_DIR: ${{ runner.temp }}/concord-k-package
+          OUT_DIR: ${{ runner.temp }}/concord-k-artifact
+        run: |
+          mkdir -p "$PKG_DIR" "$OUT_DIR"
+          cp -p "$DIST_DIR/concord" "$DIST_DIR/libconcord_tsnet.so" "$PKG_DIR/"
+          jq '{schema, target, version, core, tsnet}' "$DIST_DIR/dist.json" > "$PKG_DIR/dist.json"
+          jq -e 'keys == ["core","schema","target","tsnet","version"] and (has("inputs") | not)' \
+            "$PKG_DIR/dist.json" >/dev/null
+          git rev-parse HEAD > "$PKG_DIR/source.txt"
+          tar -czf "$OUT_DIR/$ARTIFACT.tar.gz" -C "$PKG_DIR" \
+            concord libconcord_tsnet.so dist.json source.txt
+          expected=$(printf '%s\n' concord dist.json libconcord_tsnet.so source.txt | LC_ALL=C sort)
+          actual=$(tar -tzf "$OUT_DIR/$ARTIFACT.tar.gz" | LC_ALL=C sort)
+          test "$actual" = "$expected"
+
+      - name: Verify package and ELF dependencies
+        env:
+          OUT_DIR: ${{ runner.temp }}/concord-k-artifact
+          EXTRACT_DIR: ${{ runner.temp }}/concord-k-extract
+        run: |
+          mkdir -p "$EXTRACT_DIR"
+          tar -xzf "$OUT_DIR/$ARTIFACT.tar.gz" -C "$EXTRACT_DIR"
+          test "$(cat "$EXTRACT_DIR/source.txt")" = "$(git rev-parse HEAD)"
+          cd "$EXTRACT_DIR"
+          jq -e --arg target "$TARGET" '
+            (keys == ["core","schema","target","tsnet","version"]) and
+            (has("inputs") | not) and
+            .schema == 1 and .target == $target and
+            .core.file == "concord" and .tsnet.file == "libconcord_tsnet.so" and
+            .tsnet.pinned == true
+          ' dist.json >/dev/null
+          for component in core tsnet; do
+            file=$(jq -r ".${component}.file" dist.json)
+            hash=$(jq -r ".${component}.sha256" dist.json)
+            echo "$hash  $file" | sha256sum -c -
+          done
+          test -x concord
+          {
+            echo "target: $TARGET"
+            . /etc/os-release
+            echo "runner os: $PRETTY_NAME"
+            echo "glibc: $(ldd --version | head -n 1)"
+            for f in concord libconcord_tsnet.so; do
+              echo "== file $f =="
+              file "$f"
+              echo "== readelf -h $f =="
+              readelf -h "$f"
+              echo "== readelf -l $f =="
+              readelf -l "$f"
+              echo "== readelf -d $f =="
+              readelf -d "$f"
+              echo "== ldd ./$f =="
+              ldd "./$f"
+            done
+          } > "$OUT_DIR/dependencies.txt"
+          for f in concord libconcord_tsnet.so; do
+            file "$f" | grep -q 'ELF 64-bit LSB.*x86-64'
+            if ldd "./$f" | grep -q 'not found'; then
+              echo "$f has unresolved shared libraries" >&2
+              exit 1
+            fi
+          done
+          readelf -l concord | grep -q 'Requesting program interpreter'
+
+      - name: Smoke test isolated loopback
+        env:
+          EXTRACT_DIR: ${{ runner.temp }}/concord-k-extract
+        run: |
+          work="$RUNNER_TEMP/concord-k-smoke"
+          mkdir -p "$work"
+          port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+          secret="synthetic-loopback-secret"
+          cat > "$work/config.yaml" <<EOF
+          mixed-port: 0
+          log-level: warning
+          external-controller: 127.0.0.1:${port}
+          secret: ${secret}
+          proxies:
+            - name: synthetic-leigod
+              type: leigod
+              server: 127.0.0.1
+              port: 9
+              username: synthetic-user
+              password: 0123456789abcdef
+              udp: true
+          proxy-groups:
+            - name: synthetic-proxy
+              type: select
+              proxies: [synthetic-leigod, DIRECT]
+          rules:
+            - MATCH,DIRECT
+          EOF
+          if ! "$EXTRACT_DIR/concord" -t -c "$work/config.yaml" > "$work/check.json"; then
+            cat "$work/check.json" >&2
+            exit 1
+          fi
+          jq -e '.warnings == []' "$work/check.json" >/dev/null || {
+            cat "$work/check.json" >&2
+            exit 1
+          }
+          "$EXTRACT_DIR/concord" run -d "$work/home" -c "$work/config.yaml" > "$work/run.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          base="http://127.0.0.1:${port}"
+          ready=0
+          for _ in $(seq 1 50); do
+            if curl --noproxy '*' -sS --max-time 1 -o /dev/null "$base/version"; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat "$work/run.log" >&2
+              exit 1
+            fi
+            sleep 0.1
+          done
+          if [ "$ready" != 1 ]; then
+            cat "$work/run.log" >&2
+            exit 1
+          fi
+          code=$(curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' "$base/version")
+          test "$code" = "401"
+          expected="v$(jq -r .version "$EXTRACT_DIR/dist.json")"
+          version=$(curl --noproxy '*' -fsS --max-time 2 -H "Authorization: Bearer ${secret}" "$base/version")
+          jq -e --arg expected "$expected" '.meta == true and .version == $expected' <<< "$version" >/dev/null
+          kill -TERM "$pid"
+          wait "$pid"
+          trap - EXIT
+
+      - name: Write checksums
+        env:
+          OUT_DIR: ${{ runner.temp }}/concord-k-artifact
+        run: |
+          cd "$OUT_DIR"
+          sha256sum "$ARTIFACT.tar.gz" dependencies.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload CI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concord-k-linux-amd64
+          path: ${{ runner.temp }}/concord-k-artifact
+          if-no-files-found: error
+          retention-days: 14
