@@ -30,6 +30,7 @@ pub enum OutboundKind {
     ShadowsocksR,
     Snell,
     Socks5,
+    Leigod,
     GostRelay,
     Http,
     Vmess,
@@ -64,6 +65,7 @@ impl OutboundKind {
             OutboundKind::ShadowsocksR => "ShadowsocksR",
             OutboundKind::Snell => "Snell",
             OutboundKind::Socks5 => "Socks5",
+            OutboundKind::Leigod => "Leigod",
             OutboundKind::GostRelay => "GostRelay",
             OutboundKind::Http => "Http",
             OutboundKind::Vmess => "Vmess",
@@ -108,6 +110,7 @@ impl OutboundKind {
             | OutboundKind::ShadowsocksR
             | OutboundKind::Snell
             | OutboundKind::Socks5
+            | OutboundKind::Leigod
             | OutboundKind::GostRelay
             | OutboundKind::Http
             | OutboundKind::Vmess

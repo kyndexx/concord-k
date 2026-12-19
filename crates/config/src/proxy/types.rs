@@ -447,6 +447,30 @@ pub struct Socks5Opts {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeigodOpts {
+    pub server: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub leigod_tag: Option<String>,
+}
+
+impl LeigodOpts {
+    pub fn checksum(&self) -> Option<u8> {
+        let password = self.password.as_bytes();
+        if password.len() != 16 {
+            return None;
+        }
+        let sum = password
+            .get(6)?
+            .wrapping_add(*password.get(10)?)
+            .wrapping_add(0x2c);
+        let checksum = 0u8.wrapping_sub(sum);
+        (checksum != 0).then_some(checksum)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HttpProxyOpts {
     pub server: String,
     pub port: u16,
@@ -665,6 +689,7 @@ pub enum ProxyKind {
     Tuic(Box<TuicOpts>),
     AnyTls(Box<AnyTlsOpts>),
     Socks5(Socks5Opts),
+    Leigod(LeigodOpts),
     GostRelay(Box<GostRelayOpts>),
     Http(HttpProxyOpts),
     WireGuard(Box<WireGuardOpts>),
@@ -694,6 +719,7 @@ impl ProxyKind {
             ProxyKind::Tuic(_) => "tuic",
             ProxyKind::AnyTls(_) => "anytls",
             ProxyKind::Socks5(_) => "socks5",
+            ProxyKind::Leigod(_) => "leigod",
             ProxyKind::GostRelay(_) => "gost-relay",
             ProxyKind::Http(_) => "http",
             ProxyKind::WireGuard(_) => "wireguard",
@@ -727,6 +753,7 @@ impl ProxyKind {
             ProxyKind::Tuic(o) => Some((&o.server, o.port)),
             ProxyKind::AnyTls(o) => Some((&o.server, o.port)),
             ProxyKind::Socks5(o) => Some((&o.server, o.port)),
+            ProxyKind::Leigod(o) => Some((&o.server, o.port)),
             ProxyKind::GostRelay(o) => Some((&o.server, o.port)),
             ProxyKind::Http(o) => Some((&o.server, o.port)),
             ProxyKind::Hysteria(o) => Some((&o.server, o.port)),

@@ -15,6 +15,7 @@ mod http;
 mod hysteria;
 mod hysteria2;
 mod lazy;
+mod leigod;
 mod link;
 mod masque;
 mod mieru;

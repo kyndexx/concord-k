@@ -47,6 +47,14 @@ fn a_rejected_value_is_named_by_its_field_and_never_quoted() {
             "reserved",
             json!({"type":"wireguard", "private-key":SECRET, "reserved":SECRET}),
         ),
+        (
+            "password",
+            json!({"type":"leigod", "username":"u", "password":SECRET}),
+        ),
+        (
+            "username",
+            json!({"type":"leigod", "username":SECRET.repeat(32), "password":"0123456789abcdef"}),
+        ),
     ];
     for (field, mut node) in cases {
         node["name"] = json!("n");
