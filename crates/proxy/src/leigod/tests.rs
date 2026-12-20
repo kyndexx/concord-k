@@ -8,17 +8,20 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_common::{
     Address, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, Outbound,
     OutboundKind, PacketBuf, recv_packet,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use super::*;
@@ -334,6 +337,179 @@ async fn xor_stream_handles_short_writes_backpressure_and_reads_unchanged() {
     let mut raw = [0u8; 4];
     stream.read_exact(&mut raw).await.unwrap();
     assert_eq!(raw, [0x00, 0x01, 0xfe, 0xff]);
+}
+
+struct RecordingSink {
+    max_accept: usize,
+    pending: bool,
+    toggle: bool,
+    wire: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AsyncRead for RecordingSink {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for RecordingSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        if this.pending && !this.toggle {
+            this.toggle = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        this.toggle = false;
+        let take = buf.len().min(this.max_accept);
+        this.wire.lock().unwrap().extend_from_slice(&buf[..take]);
+        Poll::Ready(Ok(take))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Stream for RecordingSink {}
+
+fn synthetic_bytes(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|index| {
+            (index as u8)
+                .wrapping_mul(29)
+                .wrapping_add((index >> 8) as u8)
+                ^ 0x5a
+        })
+        .collect()
+}
+
+fn assert_xor_output(wire: &Arc<Mutex<Vec<u8>>>, payload: &[u8]) {
+    let expected: Vec<u8> = payload.iter().map(|byte| byte ^ 0x01).collect();
+    assert_eq!(wire.lock().unwrap().as_slice(), expected.as_slice());
+}
+
+#[tokio::test]
+async fn xor_stream_grows_lazily_and_stays_bounded_across_64kib() {
+    let steps = [
+        1usize,
+        COPY_BUFFER_SIZE / 2,
+        COPY_BUFFER_SIZE / 2 + 1,
+        COPY_BUFFER_SIZE,
+        COPY_BUFFER_SIZE,
+    ];
+    let total: usize = steps.iter().sum();
+    assert!(total > 2 * COPY_BUFFER_SIZE);
+    let payload = synthetic_bytes(total);
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let sink = RecordingSink {
+        max_accept: usize::MAX,
+        pending: false,
+        toggle: false,
+        wire: wire.clone(),
+    };
+    let mut stream = XorStream {
+        inner: Box::new(sink),
+        scratch: Vec::new(),
+    };
+    let mut offset = 0usize;
+    for (index, &len) in steps.iter().enumerate() {
+        stream
+            .write_all(&payload[offset..offset + len])
+            .await
+            .unwrap();
+        offset += len;
+        assert!(stream.scratch.len() <= COPY_BUFFER_SIZE);
+        assert!(
+            stream.scratch.capacity() <= COPY_BUFFER_SIZE,
+            "step {index}: capacity {} exceeds {COPY_BUFFER_SIZE}",
+            stream.scratch.capacity()
+        );
+        if index == 0 {
+            assert_eq!(stream.scratch.len(), 1);
+            assert!(
+                stream.scratch.capacity() < COPY_BUFFER_SIZE / 4,
+                "a one-byte write allocated {} bytes",
+                stream.scratch.capacity()
+            );
+        }
+    }
+    assert_eq!(stream.scratch.len(), COPY_BUFFER_SIZE);
+    assert_eq!(stream.scratch.capacity(), COPY_BUFFER_SIZE);
+    stream.flush().await.unwrap();
+    assert_xor_output(&wire, &payload);
+}
+
+#[tokio::test]
+async fn xor_stream_short_pending_writes_preserve_output_past_64kib() {
+    let total = COPY_BUFFER_SIZE * 2 + 17;
+    let payload = synthetic_bytes(total);
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let sink = RecordingSink {
+        max_accept: 4096,
+        pending: true,
+        toggle: false,
+        wire: wire.clone(),
+    };
+    let mut stream = XorStream {
+        inner: Box::new(sink),
+        scratch: Vec::new(),
+    };
+    stream.write_all(&payload).await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(stream.scratch.len(), COPY_BUFFER_SIZE);
+    assert!(stream.scratch.capacity() <= COPY_BUFFER_SIZE);
+    assert_eq!(wire.lock().unwrap().len(), payload.len());
+    assert_xor_output(&wire, &payload);
+}
+
+#[tokio::test]
+async fn xor_stream_does_not_double_capacity_from_32767_to_32768() {
+    let first = COPY_BUFFER_SIZE - 1;
+    let second = COPY_BUFFER_SIZE;
+    let payload = synthetic_bytes(first + second);
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let sink = RecordingSink {
+        max_accept: usize::MAX,
+        pending: false,
+        toggle: false,
+        wire: wire.clone(),
+    };
+    let mut stream = XorStream {
+        inner: Box::new(sink),
+        scratch: Vec::new(),
+    };
+    stream.write_all(&payload[..first]).await.unwrap();
+    assert!(
+        stream.scratch.capacity() <= COPY_BUFFER_SIZE,
+        "after {first} bytes capacity is {}",
+        stream.scratch.capacity()
+    );
+    let before = stream.scratch.capacity();
+    stream.write_all(&payload[first..]).await.unwrap();
+    assert!(
+        stream.scratch.capacity() <= COPY_BUFFER_SIZE,
+        "after {second} bytes capacity is {}",
+        stream.scratch.capacity()
+    );
+    assert_eq!(stream.scratch.capacity(), before);
+    assert_eq!(stream.scratch.len(), COPY_BUFFER_SIZE);
+    assert_xor_output(&wire, &payload);
 }
 
 #[test]

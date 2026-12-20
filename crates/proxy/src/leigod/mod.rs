@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, Outbound, OutboundInfo,
     OutboundKind, PacketBuf, PacketSession, Stream,
@@ -409,8 +410,12 @@ impl AsyncWrite for XorStream {
             return Poll::Ready(Ok(0));
         }
         let this = self.get_mut();
-        let take = buf.len().min(16 * 1024);
+        let take = buf.len().min(COPY_BUFFER_SIZE);
         if this.scratch.len() < take {
+            if take > COPY_BUFFER_SIZE / 2 && this.scratch.capacity() < take {
+                this.scratch
+                    .reserve_exact(COPY_BUFFER_SIZE - this.scratch.len());
+            }
             this.scratch.resize(take, 0);
         }
         let Some(chunk) = buf.get(..take) else {
