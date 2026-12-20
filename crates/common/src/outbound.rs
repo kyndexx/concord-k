@@ -99,6 +99,7 @@ impl OutboundKind {
             | OutboundKind::WireGuard
             | OutboundKind::Masque
             | OutboundKind::OpenVpn
+            | OutboundKind::Leigod
             | OutboundKind::Tailscale => true,
             OutboundKind::Reject
             | OutboundKind::RejectDrop
@@ -110,7 +111,6 @@ impl OutboundKind {
             | OutboundKind::ShadowsocksR
             | OutboundKind::Snell
             | OutboundKind::Socks5
-            | OutboundKind::Leigod
             | OutboundKind::GostRelay
             | OutboundKind::Http
             | OutboundKind::Vmess
@@ -370,6 +370,14 @@ fn ip_version_allowed(version: IpVersion, ipv6_enabled: bool) -> io::Result<()> 
     Ok(())
 }
 
+/// The outbound a DNS lookup is requested through: a node that resolves IPv4 targets locally,
+/// such as Leigod. `addr` keeps a same-named provider replacement from being taken for it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DnsLeaf {
+    pub name: Arc<str>,
+    pub addr: Arc<str>,
+}
+
 /// Names for proxy servers go to `proxy-server-nameserver`; the initiator decides that.
 #[async_trait]
 pub trait HostResolver: Send + Sync {
@@ -379,6 +387,18 @@ pub trait HostResolver: Send + Sync {
         version: IpVersion,
         initiator: Initiator,
     ) -> io::Result<LookupIps>;
+
+    /// Resolves a target for `leaf`. Resolvers without per-leaf routing fall back to `lookup`.
+    async fn lookup_via(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+        leaf: &DnsLeaf,
+    ) -> io::Result<LookupIps> {
+        let _ = leaf;
+        self.lookup(host, version, initiator).await
+    }
 
     /// The `ECHConfigList` of the HTTPS record for `host`.
     async fn resolve_ech(&self, host: &str, initiator: Initiator) -> io::Result<Vec<u8>> {
@@ -583,11 +603,13 @@ impl<'a> DialCx<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::OutboundKind::{Compatible, Direct, Masque, OpenVpn, Tailscale, WireGuard};
+    use super::OutboundKind::{Compatible, Direct, Leigod, Masque, OpenVpn, Tailscale, WireGuard};
 
     #[test]
     fn direct_and_the_tunnel_outbounds_are_l3() {
-        for kind in [Direct, Compatible, WireGuard, Masque, OpenVpn, Tailscale] {
+        for kind in [
+            Direct, Compatible, WireGuard, Masque, OpenVpn, Leigod, Tailscale,
+        ] {
             assert!(kind.is_l3(), "{kind:?}");
         }
     }

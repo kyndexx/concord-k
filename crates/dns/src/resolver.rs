@@ -157,7 +157,7 @@ impl PolicyItem {
 }
 
 #[derive(Clone)]
-struct Entry {
+pub(crate) struct Entry {
     msg: Arc<Message>,
     expire: Instant,
     upstream: Arc<str>,
@@ -190,20 +190,20 @@ enum Age {
     Remaining(u32),
 }
 
-enum Cache {
+pub(crate) enum Cache {
     Lru(LruCache<String, Entry>),
     Arc(ArcCache<String, Entry>),
 }
 
 impl Cache {
-    fn usage(&self) -> (u64, u64, u64) {
+    pub(crate) fn usage(&self) -> (u64, u64, u64) {
         match self {
             Self::Lru(c) => (c.len() as u64, c.capacity() as u64, c.storage_bytes()),
             Self::Arc(c) => (c.len() as u64, c.capacity() as u64, c.storage_bytes()),
         }
     }
 
-    fn new(algorithm: CacheAlgorithm, size: i32) -> Self {
+    pub(crate) fn new(algorithm: CacheAlgorithm, size: i32) -> Self {
         let size = usize::try_from(size)
             .ok()
             .filter(|size| *size > 0)
@@ -215,7 +215,7 @@ impl Cache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Entry> {
+    pub(crate) fn get(&mut self, key: &str) -> Option<Entry> {
         match self {
             Cache::Lru(cache) => cache.get(key),
             Cache::Arc(cache) => cache.get(key),
@@ -223,14 +223,14 @@ impl Cache {
         .cloned()
     }
 
-    fn put(&mut self, key: String, entry: Entry) {
+    pub(crate) fn put(&mut self, key: String, entry: Entry) {
         match self {
             Cache::Lru(cache) => cache.insert(key, entry),
             Cache::Arc(cache) => cache.insert(key, entry),
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         match self {
             Cache::Lru(cache) => cache.clear(),
             Cache::Arc(cache) => cache.clear(),
@@ -272,6 +272,7 @@ pub(crate) struct Group {
     parts: GroupParts,
     state: Mutex<GroupState>,
     events: Arc<dyn EventSink>,
+    scoped: Option<crate::engine::ScopedCache>,
 }
 
 impl Group {
@@ -284,6 +285,22 @@ impl Group {
     }
 
     pub(crate) fn new(parts: GroupParts, events: Arc<dyn EventSink>) -> Arc<Self> {
+        Self::with_scoped(parts, events, None)
+    }
+
+    pub(crate) fn new_scoped(
+        parts: GroupParts,
+        events: Arc<dyn EventSink>,
+        scoped: crate::engine::ScopedCache,
+    ) -> Arc<Self> {
+        Self::with_scoped(parts, events, Some(scoped))
+    }
+
+    fn with_scoped(
+        parts: GroupParts,
+        events: Arc<dyn EventSink>,
+        scoped: Option<crate::engine::ScopedCache>,
+    ) -> Arc<Self> {
         Arc::new(Group {
             state: Mutex::new(GroupState {
                 cache: Cache::new(parts.cache_algorithm, parts.cache_size),
@@ -291,6 +308,7 @@ impl Group {
             }),
             parts,
             events,
+            scoped,
         })
     }
 
@@ -301,11 +319,36 @@ impl Group {
     pub(crate) fn clear_cache(&self) {
         let mut state = lock(&self.state);
         state.flights.clear();
-        state.cache.clear();
+        if let Some(scoped) = &self.scoped {
+            scoped.clear();
+        } else {
+            state.cache.clear();
+        }
+    }
+
+    pub(crate) fn clear_flights(&self) {
+        lock(&self.state).flights.clear();
+    }
+
+    pub(crate) fn scoped_current(&self) -> bool {
+        self.scoped
+            .as_ref()
+            .is_none_or(crate::engine::ScopedCache::current)
     }
 
     fn cached(&self, query: &hickory_proto::op::Query) -> Option<Entry> {
-        msg::with_cache_key(query, |key| lock(&self.state).cache.get(key))
+        let Some(scoped) = &self.scoped else {
+            return msg::with_cache_key(query, |key| lock(&self.state).cache.get(key));
+        };
+        msg::with_cache_key(query, |key| scoped.get(key))
+    }
+
+    fn store(&self, state: &mut GroupState, key: String, entry: Entry) {
+        if let Some(scoped) = &self.scoped {
+            scoped.put(&key, entry);
+        } else {
+            state.cache.put(key, entry);
+        }
     }
 
     fn should_ip_fallback(&self, ip: IpAddr) -> bool {
@@ -391,7 +434,7 @@ impl Group {
                 {
                     state.flights.remove(&key);
                     if let Some((key, entry)) = cached {
-                        state.cache.put(key, entry);
+                        group.store(&mut state, key, entry);
                     }
                     (result.is_err() && matches!(retry, Retry::Once)).then(|| {
                         let (next_tx, next_rx) = watch::channel(None);
@@ -748,6 +791,83 @@ fn note_for(initiator: Initiator, id: Option<u64>) {
         && initiator != Initiator::Proxy
     {
         query_trail::note_query(id);
+    }
+}
+
+#[cfg(test)]
+mod via_cache_tests {
+    use std::sync::{Arc, Barrier};
+
+    use concord_common::outbound::DnsLeaf;
+
+    use super::*;
+    use crate::engine::ViaCache;
+    use crate::tests::support::config;
+
+    fn entry(upstream: &str) -> Entry {
+        Entry {
+            msg: Arc::new(Message::new(
+                0,
+                hickory_proto::op::MessageType::Query,
+                hickory_proto::op::OpCode::Query,
+            )),
+            expire: Instant::now() + Duration::from_secs(60),
+            upstream: Arc::from(upstream),
+        }
+    }
+
+    fn leaf() -> DnsLeaf {
+        DnsLeaf {
+            name: Arc::from("lg"),
+            addr: Arc::from("lg.test:443"),
+        }
+    }
+
+    #[test]
+    fn old_generation_cannot_read_new_entries_or_write_after_clear() {
+        let cache = ViaCache::new(&config(&["127.0.0.1".into()]));
+        let old = cache.scoped(&leaf());
+        old.put("q", entry("old"));
+        assert!(old.get("q").is_some());
+        cache.clear();
+        assert!(old.get("q").is_none());
+
+        let new = cache.scoped(&leaf());
+        new.put("fresh", entry("new"));
+        assert!(old.get("fresh").is_none(), "old generation read new cache");
+        assert_eq!(&*new.get("fresh").unwrap().upstream, "new");
+        old.put("stale", entry("old-after-clear"));
+        assert!(
+            new.get("stale").is_none(),
+            "old generation wrote after clear"
+        );
+    }
+
+    #[test]
+    fn barrier_raced_clear_lets_no_old_generation_write_survive() {
+        let cache = Arc::new(ViaCache::new(&config(&["127.0.0.1".into()])));
+        for _ in 0..64 {
+            let old = cache.scoped(&leaf());
+            let barrier = Arc::new(Barrier::new(2));
+            let clearer = Arc::clone(&cache);
+            let start = Arc::clone(&barrier);
+            let clearing = std::thread::spawn(move || {
+                start.wait();
+                clearer.clear();
+            });
+            barrier.wait();
+            old.put("stale", entry("old-in-flight"));
+            clearing.join().unwrap();
+            assert!(old.get("stale").is_none());
+            let new = cache.scoped(&leaf());
+            assert!(
+                new.get("stale").is_none(),
+                "an old in-flight put survived clear"
+            );
+            new.put("fresh", entry("new"));
+            assert!(old.get("fresh").is_none());
+            cache.clear();
+        }
     }
 }
 

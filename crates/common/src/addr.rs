@@ -213,9 +213,55 @@ pub fn is_lan(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` is not a public unicast address: [is_lan] plus IPv4 broadcast,
+/// `0.0.0.0/8`, carrier-grade NAT `100.64.0.0/10` and `240.0.0.0/4`, with IPv4-mapped
+/// addresses classified as IPv4.
+pub fn is_non_public(ip: IpAddr) -> bool {
+    if is_lan(ip) {
+        return true;
+    }
+    match unmap(ip) {
+        IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            ip.is_broadcast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || octets[0] >= 240
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_public_extends_lan_with_cgnat_broadcast_and_reserved() {
+        for ip in [
+            "100.64.0.1",
+            "100.127.255.254",
+            "255.255.255.255",
+            "0.1.2.3",
+            "240.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:255.255.255.255",
+            "192.168.1.1",
+            "fe80::1",
+        ] {
+            assert!(is_non_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "198.18.0.1",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(!is_non_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn lan_covers_the_go_helper_set() {

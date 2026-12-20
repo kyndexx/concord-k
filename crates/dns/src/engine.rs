@@ -1,15 +1,18 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use concord_common::dns_relay::DnsHijack;
 use concord_common::mesh::MeshClaims;
+use concord_common::outbound::DnsLeaf;
+use concord_common::sync::lock;
 use concord_common::{
     CoreError, DnsMode, EventSink, Host, HostResolver, Initiator, IpVersion, LookupIps, SockOpts,
     SocketFactory,
 };
+use concord_config::dns::DnsConfig;
 use concord_platform::Platform;
 use concord_tls::TrustStore;
 use hickory_proto::op::{Message, ResponseCode};
@@ -22,8 +25,96 @@ use crate::enhance::Enhancer;
 use crate::fakeip::FakeIpPool;
 use crate::hosts::Hosts;
 use crate::msg;
-use crate::resolver::Group;
+use crate::resolver::{Cache, Entry, Group};
 use crate::system::SystemServers;
+
+struct ViaCacheState {
+    generation: u64,
+    cache: Cache,
+}
+
+/// The bounded, leaf-scoped answer cache shared by via groups: at most the configured
+/// main cache size in total, each key prefixed by the leaf, and cleared by generation.
+/// Generation and cache live under one lock so a check and a get/put cannot straddle a clear.
+pub(crate) struct ViaCache {
+    state: Arc<Mutex<ViaCacheState>>,
+}
+
+impl ViaCache {
+    pub(crate) fn new(config: &DnsConfig) -> Self {
+        ViaCache {
+            state: Arc::new(Mutex::new(ViaCacheState {
+                generation: 0,
+                cache: Cache::new(config.cache_algorithm, config.cache_max_size),
+            })),
+        }
+    }
+
+    pub(crate) fn scoped(&self, leaf: &DnsLeaf) -> ScopedCache {
+        let state = lock(&self.state);
+        ScopedCache {
+            state: Arc::clone(&self.state),
+            created: state.generation,
+            prefix: Arc::from(format!(
+                "{}:{}\u{0}{}:{}",
+                leaf.name.len(),
+                leaf.name,
+                leaf.addr.len(),
+                leaf.addr
+            )),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = lock(&self.state);
+        state.generation = state.generation.wrapping_add(1);
+        state.cache.clear();
+    }
+
+    pub(crate) fn usage_try(&self) -> Option<(u64, u64, u64)> {
+        Some(self.state.try_lock().ok()?.cache.usage())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ScopedCache {
+    state: Arc<Mutex<ViaCacheState>>,
+    created: u64,
+    prefix: Arc<str>,
+}
+
+impl ScopedCache {
+    pub(crate) fn current(&self) -> bool {
+        lock(&self.state).generation == self.created
+    }
+
+    fn key(&self, key: &str) -> String {
+        format!("{}\u{0}{key}", self.prefix)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<Entry> {
+        let key = self.key(key);
+        let mut state = lock(&self.state);
+        if state.generation != self.created {
+            return None;
+        }
+        state.cache.get(&key)
+    }
+
+    pub(crate) fn put(&self, key: &str, entry: Entry) {
+        let key = self.key(key);
+        let mut state = lock(&self.state);
+        if state.generation == self.created {
+            state.cache.put(key, entry);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = lock(&self.state);
+        state.generation = state.generation.wrapping_add(1);
+        state.cache.clear();
+    }
+}
 
 const SAFE_UDP_PACKET_SIZE: usize = 2048;
 
@@ -81,6 +172,8 @@ pub struct Resolver {
     pub(crate) scripts: crate::scripted::ScriptAnswers,
     pub(crate) dial: Arc<crate::dialer::Shared>,
     pub(crate) mesh: Option<Arc<dyn MeshClaims>>,
+    /// Leaf-scoped groups for implicit main DoH lookups a Leigod node asks for; lazy and bounded.
+    pub(crate) via: Option<Arc<crate::build::ViaLookup>>,
     /// The resolver for the joined network's own lookups, built when there is a network. It
     /// has its own upstream connections and answers, so nothing the network carries serves
     /// what the network needs to come up. The two share the system servers.
@@ -109,6 +202,16 @@ impl Resolver {
             .try_fold((used, bytes), |(entries, bytes), group| {
                 let (n, _, size) = group.try_cache_usage()?;
                 Some((entries.checked_add(n)?, bytes.checked_add(size)?))
+            })
+            .and_then(|(entries, bytes)| {
+                let mut total = (entries, bytes);
+                for resolver in resolvers.clone() {
+                    if let Some(via) = &resolver.via {
+                        let (n, _, size) = via.cache_usage_try()?;
+                        total = (total.0.checked_add(n)?, total.1.checked_add(size)?);
+                    }
+                }
+                Some(total)
             });
         let mut pools = std::collections::HashSet::new();
         let mut storage = Some(0u64);
@@ -272,6 +375,9 @@ impl Resolver {
         for group in self.groups() {
             group.clear_cache();
         }
+        if let Some(via) = &self.via {
+            via.clear_cache();
+        }
         if let Some(own) = &self.own {
             own.clear_groups();
         }
@@ -280,6 +386,9 @@ impl Resolver {
     fn reset_clients(&self) {
         for client in &self.clients {
             client.reset();
+        }
+        if let Some(via) = &self.via {
+            via.reset_clients();
         }
         if let Some(own) = &self.own {
             own.reset_clients();
@@ -359,6 +468,7 @@ impl Resolver {
         version: IpVersion,
         initiator: Initiator,
         view: &Scope,
+        leaf: Option<&DnsLeaf>,
     ) -> io::Result<LookupIps> {
         if version == IpVersion::Ipv6 && !self.ipv6.load(Ordering::Relaxed) {
             return Err(CoreError::Ipv6Disabled.into());
@@ -404,7 +514,18 @@ impl Resolver {
         {
             return found;
         }
-        let group = self.group_for(initiator);
+        let scoped = match (leaf, &self.via) {
+            (Some(leaf), Some(via))
+                if via.applies() && !matches!(initiator, Initiator::Proxy | Initiator::Direct) =>
+            {
+                Some(via.group(leaf)?)
+            }
+            _ => None,
+        };
+        let (group, _entry) = match &scoped {
+            Some((group, entry)) => (group.clone(), Some(Arc::clone(entry))),
+            None => (Arc::clone(self.group_for(initiator)), None),
+        };
         match version {
             IpVersion::Ipv4 => group.lookup_v4(host, initiator).await,
             IpVersion::Ipv6 => group.lookup_v6(host, initiator).await,
@@ -436,7 +557,20 @@ where
     ) -> io::Result<LookupIps> {
         let held = (self.0)().ok_or(io::ErrorKind::NotConnected)?;
         held.as_ref()
-            .lookup_with(host, version, initiator, &self.1)
+            .lookup_with(host, version, initiator, &self.1, None)
+            .await
+    }
+
+    async fn lookup_via(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+        leaf: &DnsLeaf,
+    ) -> io::Result<LookupIps> {
+        let held = (self.0)().ok_or(io::ErrorKind::NotConnected)?;
+        held.as_ref()
+            .lookup_with(host, version, initiator, &self.1, Some(leaf))
             .await
     }
 
@@ -482,7 +616,18 @@ impl HostResolver for Resolver {
         version: IpVersion,
         initiator: Initiator,
     ) -> io::Result<LookupIps> {
-        self.lookup_with(host, version, initiator, &Scope::Live)
+        self.lookup_with(host, version, initiator, &Scope::Live, None)
+            .await
+    }
+
+    async fn lookup_via(
+        &self,
+        host: &str,
+        version: IpVersion,
+        initiator: Initiator,
+        leaf: &DnsLeaf,
+    ) -> io::Result<LookupIps> {
+        self.lookup_with(host, version, initiator, &Scope::Live, Some(leaf))
             .await
     }
 

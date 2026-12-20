@@ -4,6 +4,7 @@ mod mesh;
 pub(super) mod scripts;
 mod shared_dial;
 pub(super) mod support;
+mod via;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;

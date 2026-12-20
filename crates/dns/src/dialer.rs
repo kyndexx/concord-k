@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use async_trait::async_trait;
 use concord_common::dial::{DnsHop, THROUGH};
 use concord_common::mesh::{MeshClaims, policy_for};
+use concord_common::outbound::DnsLeaf;
 use concord_common::packet::PacketBuf;
 use concord_common::{
     Address, BoxStream, CoreError, Initiator, PacketSession, SockOpts, SocketFactory, Tasks,
@@ -51,6 +52,17 @@ pub trait UpstreamDialer: Send + Sync {
         lookup: &dyn UpstreamLookup,
     ) -> io::Result<BoxStream>;
 
+    /// A connection for a lookup whose upstream is carried by the exact leaf the resolver
+    /// asks for. `leaf.addr` identifies the leaf behind a name that a provider may replace.
+    async fn connect_leaf(
+        &self,
+        leaf: &DnsLeaf,
+        target: &Address,
+        lookup: &dyn UpstreamLookup,
+    ) -> io::Result<BoxStream> {
+        self.connect(&leaf.name, target, lookup).await
+    }
+
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>>;
 }
 
@@ -92,6 +104,8 @@ pub(crate) async fn passing<T>(
 pub(crate) enum Via {
     Direct,
     Named(String),
+    /// An implicit main DoH upstream carried through the Leigod leaf that asked for the lookup.
+    Leaf(DnsLeaf),
     Rules,
 }
 
@@ -102,6 +116,34 @@ impl Via {
             Some(name) if !name.is_empty() => Via::Named(name.to_string()),
             _ if respect_rules => Via::Rules,
             _ => Via::Direct,
+        }
+    }
+}
+
+enum Tunnel {
+    Named(String),
+    Leaf(DnsLeaf),
+}
+
+impl Tunnel {
+    fn name(&self) -> String {
+        match self {
+            Tunnel::Named(name) => name.clone(),
+            Tunnel::Leaf(leaf) => leaf.name.to_string(),
+        }
+    }
+
+    async fn connect(
+        &self,
+        dialer: &dyn UpstreamDialer,
+        target: &Address,
+        lookup: &dyn UpstreamLookup,
+    ) -> io::Result<BoxStream> {
+        match self {
+            Tunnel::Named(name) => via_outbound(name, dialer.connect(name, target, lookup)).await,
+            Tunnel::Leaf(leaf) => {
+                via_outbound(&leaf.name, dialer.connect_leaf(leaf, target, lookup)).await
+            }
         }
     }
 }
@@ -259,17 +301,19 @@ impl Connector {
         &self,
         dialer: &Dialer,
         peer: Option<SocketAddr>,
-    ) -> io::Result<Option<(Arc<dyn UpstreamDialer>, String)>> {
+    ) -> io::Result<Option<(Arc<dyn UpstreamDialer>, Tunnel)>> {
         let mesh = self.shared.mesh.as_deref();
         let held = |peer| policy_for(mesh, &Address::Socket(peer));
-        let name = match &self.via {
+        let tunnel = match &self.via {
             Via::Direct => match peer.and_then(held) {
-                Some(policy) => policy.to_string(),
+                Some(policy) => Tunnel::Named(policy.to_string()),
                 None => return Ok(None),
             },
-            Via::Rules => RESPECT_RULES.to_string(),
-            Via::Named(name) => name.clone(),
+            Via::Rules => Tunnel::Named(RESPECT_RULES.to_string()),
+            Via::Named(name) => Tunnel::Named(name.clone()),
+            Via::Leaf(leaf) => Tunnel::Leaf(leaf.clone()),
         };
+        let name = tunnel.name();
         let dialer = dialer.clone();
         if let (Via::Named(_), Some(dialer)) = (&self.via, &dialer)
             && !dialer.knows(&name)
@@ -283,7 +327,10 @@ impl Connector {
             return Err(CoreError::DialerLoop(name).into());
         }
         let dialer = dialer.ok_or_else(|| io::Error::other("the tunnel is gone"))?;
-        Ok(Some((dialer, name)))
+        if matches!(self.via, Via::Leaf(_)) && !dialer.knows(&name) {
+            return Err(CoreError::UnknownNode(name).into());
+        }
+        Ok(Some((dialer, tunnel)))
     }
 
     /// The query's dialer through the tunnel, if any of its sockets can go that way.
@@ -364,9 +411,10 @@ impl Connector {
     ) -> io::Result<T> {
         let dialer = self.dialer();
         let lookup = self.bootstrap_lookup(cx);
-        if let Some((dialer, name)) = self.tunnel(&dialer, None)? {
+        if let Some((dialer, tunnel)) = self.tunnel(&dialer, None)? {
             let target = Address::new(host, port);
-            return via_outbound(&name, dialer.connect(&name, &target, &lookup))
+            return tunnel
+                .connect(dialer.as_ref(), &target, &lookup)
                 .await
                 .map(link);
         }
@@ -376,9 +424,10 @@ impl Connector {
         for ip in ips {
             let peer = SocketAddr::new(ip, port);
             let dialed = match self.tunnel(&dialer, Some(peer))? {
-                Some((dialer, name)) => {
+                Some((dialer, tunnel)) => {
                     let target = Address::Socket(peer);
-                    via_outbound(&name, dialer.connect(&name, &target, &lookup))
+                    tunnel
+                        .connect(dialer.as_ref(), &target, &lookup)
                         .await
                         .map(link)
                 }
@@ -412,7 +461,14 @@ impl Connector {
         let dialer = self.dialer();
         let ips = self.resolve(host, cx).await?;
         let peer = SocketAddr::new(first_ip(&ips)?, port);
-        if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
+        if let Some((dialer, tunnel)) = self.tunnel(&dialer, Some(peer))? {
+            let name = tunnel.name();
+            if matches!(tunnel, Tunnel::Leaf(_)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "a DNS leaf carries TCP DoH only",
+                ));
+            }
             let session =
                 via_outbound(&name, dialer.bind_udp(&name, &Address::Socket(peer))).await?;
             let socket: Arc<dyn AsyncUdpSocket> =
@@ -433,7 +489,14 @@ impl Connector {
         let dialer = self.dialer();
         let ips = self.resolve(host, cx).await?;
         let peer = SocketAddr::new(first_ip(&ips)?, port);
-        if let Some((dialer, name)) = self.tunnel(&dialer, Some(peer))? {
+        if let Some((dialer, tunnel)) = self.tunnel(&dialer, Some(peer))? {
+            let name = tunnel.name();
+            if matches!(tunnel, Tunnel::Leaf(_)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "a DNS leaf carries TCP DoH only",
+                ));
+            }
             let dest = Address::Socket(peer);
             let session = via_outbound(&name, dialer.bind_udp(&name, &dest)).await?;
             return Ok(Opened::Link(UdpLink::Session { session, peer }));

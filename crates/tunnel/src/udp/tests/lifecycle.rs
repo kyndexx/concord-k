@@ -482,6 +482,21 @@ impl GateOutbound {
         node.info.kind = OutboundKind::Direct;
         Arc::new(node)
     }
+
+    /// A Leigod leaf with the reported server address the DNS leaf identity checks.
+    pub(crate) fn leigod(name: &str, addr: &str) -> Arc<Self> {
+        let mut node = Arc::into_inner(Self::node(name, false)).unwrap();
+        node.info.kind = OutboundKind::Leigod;
+        node.info.addr = Arc::from(addr);
+        Arc::new(node)
+    }
+
+    /// A gate leaf with an explicit builtin kind.
+    pub(crate) fn kind(name: &str, kind: OutboundKind) -> Arc<Self> {
+        let mut node = Arc::into_inner(Self::node(name, false)).unwrap();
+        node.info.kind = kind;
+        Arc::new(node)
+    }
 }
 
 #[async_trait]
@@ -571,15 +586,28 @@ impl RouteMoved for NoMoved {
 struct StaticFactory(Arc<dyn Outbound>);
 
 impl NodeFactory for StaticFactory {
-    fn builtin(&self, _which: Builtin) -> Arc<dyn Outbound> {
-        self.0.clone()
+    fn builtin(&self, which: Builtin) -> Arc<dyn Outbound> {
+        match which {
+            Builtin::Direct => self.0.clone(),
+            Builtin::Reject => GateOutbound::kind("REJECT", OutboundKind::Reject),
+            Builtin::RejectDrop => GateOutbound::kind("REJECT-DROP", OutboundKind::RejectDrop),
+            Builtin::RejectReply(name) => GateOutbound::kind(name, OutboundKind::Reject),
+            Builtin::Compatible => GateOutbound::kind("COMPATIBLE", OutboundKind::Compatible),
+            Builtin::Pass => GateOutbound::kind("PASS", OutboundKind::Pass),
+            Builtin::PassRule => GateOutbound::kind("PASS-RULE", OutboundKind::PassRule),
+        }
     }
 
     fn build_def(
         &self,
         def: &concord_config::proxy::ProxyDef,
     ) -> Result<Arc<dyn Outbound>, BuildFailure> {
-        Ok(GateOutbound::node(&def.name, false))
+        Ok(match &def.kind {
+            concord_config::proxy::ProxyKind::Leigod(opts) => {
+                GateOutbound::leigod(&def.name, &format!("{}:{}", opts.server, opts.port))
+            }
+            _ => GateOutbound::node(&def.name, false),
+        })
     }
 
     fn build_map(

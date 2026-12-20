@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use concord_common::outbound::DnsLeaf;
 use concord_common::stream_buffer::COPY_BUFFER_SIZE;
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, Outbound, OutboundInfo,
-    OutboundKind, PacketBuf, PacketSession, Stream,
+    OutboundKind, PacketBuf, PacketSession, Stream, UdpIp,
 };
 use concord_config::proxy::{LeigodOpts, ProxyDef, TlsOpts};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -23,6 +24,8 @@ use crate::util::{invalid_data, lock};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod via_tests;
 
 fn fail(message: &'static str) -> io::Error {
     invalid_data(message)
@@ -35,7 +38,11 @@ fn ipv4_only() -> io::Error {
     )
 }
 
-async fn resolve_ipv4(cx: &DialCx<'_>, dst: &Address) -> io::Result<(Ipv4Addr, u16)> {
+async fn resolve_ipv4(
+    cx: &DialCx<'_>,
+    dst: &Address,
+    leaf: &DnsLeaf,
+) -> io::Result<(Ipv4Addr, u16)> {
     match dst {
         Address::Socket(addr) => match addr.ip() {
             IpAddr::V4(ip) => Ok((ip, addr.port())),
@@ -45,7 +52,7 @@ async fn resolve_ipv4(cx: &DialCx<'_>, dst: &Address) -> io::Result<(Ipv4Addr, u
             let found = cx
                 .env
                 .resolver
-                .lookup(host, IpVersion::Ipv4, cx.initiator)
+                .lookup_via(host, IpVersion::Ipv4, cx.initiator, leaf)
                 .await?;
             let ip = found.v4.iter().find_map(|ip| match ip {
                 IpAddr::V4(ip) => Some(*ip),
@@ -108,6 +115,7 @@ async fn read_reply<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<[u8; 6]> {
 struct Leigod {
     info: OutboundInfo,
     link: Link,
+    leaf: DnsLeaf,
     username: String,
     password: String,
     checksum: u8,
@@ -115,6 +123,10 @@ struct Leigod {
 }
 
 impl Leigod {
+    async fn resolve_ipv4(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<(Ipv4Addr, u16)> {
+        resolve_ipv4(cx, dst, &self.leaf).await
+    }
+
     fn request(&self, cmd: u8, ip: Ipv4Addr, port: u16) -> io::Result<Vec<u8>> {
         let user = self.username.as_bytes();
         let pass = self.password.as_bytes();
@@ -159,7 +171,7 @@ impl Outbound for Leigod {
     }
 
     async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
-        let (ip, port) = resolve_ipv4(cx, dst).await?;
+        let (ip, port) = self.resolve_ipv4(cx, dst).await?;
         let mut stream = self.link.open(cx).await?;
         let frame = self.request(0x01, ip, port)?;
         stream.write_all(&frame).await?;
@@ -178,7 +190,7 @@ impl Outbound for Leigod {
         if !self.info.udp {
             return Err(CoreError::UdpUnsupported(self.info.name.to_string()).into());
         }
-        let _ = resolve_ipv4(cx, hint).await?;
+        let _ = self.resolve_ipv4(cx, hint).await?;
         let mut control = self.link.open(cx).await?;
         let frame = self.request(0x03, Ipv4Addr::new(8, 8, 8, 8), 53)?;
         control.write_all(&frame).await?;
@@ -221,6 +233,25 @@ impl Outbound for Leigod {
         sessions.push(Arc::downgrade(&session));
         drop(sessions);
         Ok(session)
+    }
+
+    async fn resolve_udp(&self, cx: &DialCx<'_>, host: &str) -> Option<io::Result<UdpIp>> {
+        let result = async {
+            let found = cx
+                .env
+                .resolver
+                .lookup_via(host, IpVersion::Ipv4, cx.initiator, &self.leaf)
+                .await?;
+            let Some(ip) = found.v4.into_iter().find_map(|ip| match ip {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            }) else {
+                return Err(CoreError::IpNotFound(host.to_string()).into());
+            };
+            Ok(IpAddr::V4(ip).into())
+        }
+        .await;
+        Some(result)
     }
 
     fn multi_destination_udp(&self) -> bool {
@@ -469,9 +500,14 @@ pub(crate) fn build(
         def.common.udp,
     );
     info.ip_version = IpVersion::Ipv4;
+    let leaf = DnsLeaf {
+        name: Arc::clone(&info.name),
+        addr: Arc::clone(&info.addr),
+    };
     Ok(Arc::new(Leigod {
         info,
         link,
+        leaf,
         username: opts.username.clone(),
         password: opts.password.clone(),
         checksum,

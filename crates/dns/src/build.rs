@@ -1,10 +1,12 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use concord_common::DnsMode;
+use concord_common::outbound::DnsLeaf;
+use concord_common::sync::lock;
+use concord_common::{DnsMode, EventSink};
 use concord_config::dns::{
     DnsConfig, EnhancedMode, FakeIpFilterMode, PolicyEntry, PolicyKey, Upstream, UpstreamScheme,
 };
@@ -16,10 +18,11 @@ use crate::doh::{DohClient, DohTarget};
 use crate::doh3::{Doh3Client, PreferH3Client};
 use crate::doq::DoqClient;
 use crate::dot::DotClient;
-use crate::engine::{Resolver, ResolverDeps, rcode_of};
+use crate::engine::{Resolver, ResolverDeps, ViaCache, rcode_of};
 use crate::enhance::Enhancer;
 use crate::fakeip::{FakeIpPool, STORE_SIZE, STORED_SIZE};
 use crate::hosts::Hosts;
+use crate::lru::LruCache;
 use crate::matchers::{CidrSet, FilterRule, GeoFallback, Skipper, domain_matchers};
 use crate::plain::{PlainClient, Transport};
 use crate::resolver::{Group, GroupParts, PolicyItem};
@@ -28,6 +31,7 @@ use crate::trie::{DomainSet, DomainTrie};
 use crate::{DnsError, DomainMatch, IpMatch, RuleEnv};
 
 const FALLBACK_SYSTEM_SERVERS: [&str; 2] = ["114.114.114.114:53", "8.8.8.8:53"];
+const MAX_VIA_GROUPS: usize = 8;
 
 fn wrapper_only(key: &str) -> bool {
     matches!(
@@ -54,6 +58,43 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    fn via(
+        config: &DnsConfig,
+        rules: &'a dyn RuleEnv,
+        system: Arc<SystemServers>,
+        shared: Arc<Shared>,
+        bootstrap: Arc<Group>,
+    ) -> Self {
+        let system_client: ClientRef =
+            Arc::new(SystemClient::new(system, Arc::clone(&shared), Vec::new()));
+        Self {
+            shared,
+            system_client: Arc::clone(&system_client),
+            rules,
+            raw: HashMap::new(),
+            all: vec![system_client],
+            bootstrap: Some(bootstrap),
+            prefer_h3: config.prefer_h3,
+        }
+    }
+
+    fn leaf_lookup(
+        &self,
+        config: &DnsConfig,
+        deps: &ResolverDeps,
+        system: Arc<SystemServers>,
+        bootstrap: Arc<Group>,
+    ) -> Arc<ViaLookup> {
+        Arc::new(ViaLookup::new(
+            config.clone(),
+            Arc::clone(&deps.rules),
+            Arc::clone(&deps.events),
+            system,
+            Arc::clone(&self.shared),
+            bootstrap,
+        ))
+    }
+
     fn new(config: &DnsConfig, deps: &'a ResolverDeps, system: Arc<SystemServers>) -> Self {
         let shared = Arc::new(Shared::of(deps));
         let default_ns = if config.enable {
@@ -160,8 +201,18 @@ impl<'a> Builder<'a> {
         Ok(client)
     }
 
-    fn client(&mut self, up: &Upstream, respect_rules: bool) -> Result<ClientRef, DnsError> {
-        let via = Via::from_fragment(up.proxy.as_deref(), respect_rules);
+    fn client(
+        &mut self,
+        up: &Upstream,
+        respect_rules: bool,
+        leaf: Option<&DnsLeaf>,
+    ) -> Result<ClientRef, DnsError> {
+        let via = match leaf {
+            Some(leaf) if implicit_main_doh(up, respect_rules, self.prefer_h3) => {
+                Via::Leaf(leaf.clone())
+            }
+            _ => Via::from_fragment(up.proxy.as_deref(), respect_rules),
+        };
         let raw = self.raw_client(up, via)?;
         let params = Params(up);
         Ok(EcsClient::wrap(DisableTypes::wrap(raw, &params), &params))
@@ -171,9 +222,10 @@ impl<'a> Builder<'a> {
         &mut self,
         list: &[Upstream],
         respect_rules: bool,
+        leaf: Option<&DnsLeaf>,
     ) -> Result<Vec<ClientRef>, DnsError> {
         list.iter()
-            .map(|up| self.client(up, respect_rules))
+            .map(|up| self.client(up, respect_rules, leaf))
             .collect()
     }
 
@@ -186,7 +238,7 @@ impl<'a> Builder<'a> {
         let mut items = Vec::new();
         let mut trie: Option<DomainTrie<Vec<ClientRef>>> = None;
         for (index, entry) in entries.iter().enumerate() {
-            let clients = self.clients(&entry.servers, respect_rules)?;
+            let clients = self.clients(&entry.servers, respect_rules, None)?;
             let matcher = match &entry.key {
                 PolicyKey::Domain(pattern) => {
                     trie.get_or_insert_with(DomainTrie::new)
@@ -206,9 +258,194 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// A main DoH entry is carried by the asking Leigod leaf only when respect-rules chose it
+/// implicitly: no explicit fragment, HTTPS over TCP, a public IPv4 or host target, and not a
+/// local or private resolver.
+fn implicit_main_doh(up: &Upstream, respect_rules: bool, prefer_h3: bool) -> bool {
+    respect_rules
+        && up.scheme == UpstreamScheme::Https
+        && up.proxy.is_none()
+        && !prefer_h3
+        && !Params(up).is_true("h3")
+        && supported_doh_host(&up.host)
+}
+
+fn supported_doh_host(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']);
+    match host.parse::<IpAddr>() {
+        Ok(ip @ IpAddr::V4(_)) => !concord_common::addr::is_non_public(ip),
+        Ok(IpAddr::V6(_)) => false,
+        Err(_) => !is_local_hostname(host),
+    }
+}
+
+fn is_local_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || !lower.contains('.')
+        || [
+            ".localhost",
+            ".local",
+            ".lan",
+            ".internal",
+            ".home.arpa",
+            ".localdomain",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+#[derive(Default)]
 struct Filters {
     domain: Vec<Arc<dyn DomainMatch>>,
     ip: Vec<Arc<dyn IpMatch>>,
+}
+
+pub(crate) struct ViaEntry {
+    group: Arc<Group>,
+    clients: Vec<ClientRef>,
+}
+
+struct ViaGroups {
+    groups: LruCache<DnsLeaf, Arc<ViaEntry>>,
+    alive: Vec<Weak<ViaEntry>>,
+}
+
+/// Lazy, bounded groups for `Resolver::lookup_via`: one set of clients per leaf (bounded LRU),
+/// one shared bounded answer cache keyed by leaf, with generation invalidation on clear.
+pub(crate) struct ViaLookup {
+    config: DnsConfig,
+    rules: Arc<dyn RuleEnv>,
+    events: Arc<dyn EventSink>,
+    system: Arc<SystemServers>,
+    shared: Arc<Shared>,
+    bootstrap: Arc<Group>,
+    eligible: bool,
+    cache: ViaCache,
+    groups: Mutex<ViaGroups>,
+}
+
+impl ViaLookup {
+    pub(crate) fn new(
+        config: DnsConfig,
+        rules: Arc<dyn RuleEnv>,
+        events: Arc<dyn EventSink>,
+        system: Arc<SystemServers>,
+        shared: Arc<Shared>,
+        bootstrap: Arc<Group>,
+    ) -> Self {
+        let eligible = config.enable
+            && config
+                .nameserver
+                .iter()
+                .any(|up| implicit_main_doh(up, config.respect_rules, config.prefer_h3));
+        ViaLookup {
+            cache: ViaCache::new(&config),
+            config,
+            rules,
+            events,
+            system,
+            shared,
+            bootstrap,
+            eligible,
+            groups: Mutex::new(ViaGroups {
+                groups: LruCache::new(MAX_VIA_GROUPS),
+                alive: Vec::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn applies(&self) -> bool {
+        self.eligible
+    }
+
+    pub(crate) fn group(&self, leaf: &DnsLeaf) -> std::io::Result<(Arc<Group>, Arc<ViaEntry>)> {
+        loop {
+            let cached = {
+                let mut state = lock(&self.groups);
+                state.groups.get(leaf).cloned()
+            };
+            if let Some(entry) = cached {
+                return Ok((Arc::clone(&entry.group), entry));
+            }
+            let entry = build_via_group(self, leaf).map_err(std::io::Error::other)?;
+            let mut state = lock(&self.groups);
+            if let Some(existing) = state.groups.get(leaf) {
+                return Ok((Arc::clone(&existing.group), Arc::clone(existing)));
+            }
+            if !entry.group.scoped_current() {
+                drop(state);
+                continue;
+            }
+            state.alive.retain(|weak| weak.strong_count() > 0);
+            state.alive.push(Arc::downgrade(&entry));
+            state.groups.insert(leaf.clone(), entry.clone());
+            return Ok((Arc::clone(&entry.group), entry));
+        }
+    }
+
+    pub(crate) fn clear_cache(&self) {
+        let alive: Vec<_> = {
+            let mut state = lock(&self.groups);
+            self.cache.clear();
+            state.groups.clear();
+            state.alive.retain(|weak| weak.strong_count() > 0);
+            state.alive.iter().filter_map(Weak::upgrade).collect()
+        };
+        for entry in alive {
+            entry.group.clear_flights();
+        }
+    }
+
+    pub(crate) fn reset_clients(&self) {
+        let alive: Vec<_> = {
+            let state = lock(&self.groups);
+            state.alive.iter().filter_map(Weak::upgrade).collect()
+        };
+        for entry in alive {
+            for client in &entry.clients {
+                client.reset();
+            }
+        }
+    }
+
+    pub(crate) fn cache_usage_try(&self) -> Option<(u64, u64, u64)> {
+        self.cache.usage_try()
+    }
+}
+
+fn build_via_group(via: &ViaLookup, leaf: &DnsLeaf) -> Result<Arc<ViaEntry>, DnsError> {
+    let config = &via.config;
+    let rules = &*via.rules;
+    let mut builder = Builder::via(
+        config,
+        rules,
+        Arc::clone(&via.system),
+        Arc::clone(&via.shared),
+        Arc::clone(&via.bootstrap),
+    );
+    let respect = config.respect_rules;
+    let main = builder.clients(&config.nameserver, respect, Some(leaf))?;
+    let policy = builder.policy(&config.nameserver_policy, respect, "dns.nameserver-policy")?;
+    let fallback = builder.clients(&config.fallback, respect, None)?;
+    let filters = fallback_filters(config, rules)?;
+    let parts = GroupParts {
+        main,
+        fallback,
+        fallback_domain: filters.domain,
+        fallback_ip: filters.ip,
+        fallback_lazy: config.fallback_lazy_query,
+        policy: Arc::new(policy),
+        cache_algorithm: config.cache_algorithm,
+        cache_size: config.cache_max_size,
+        ipv6_timeout: Duration::from_millis(u64::from(config.ipv6_timeout)),
+        tasks: builder.shared.tasks.clone(),
+    };
+    let group = Group::new_scoped(parts, Arc::clone(&via.events), via.cache.scoped(leaf));
+    Ok(Arc::new(ViaEntry {
+        group,
+        clients: builder.all,
+    }))
 }
 
 fn fallback_filters(config: &DnsConfig, rules: &dyn RuleEnv) -> Result<Filters, DnsError> {
@@ -371,10 +608,7 @@ impl Resolver {
                 ipv6_timeout: timeout,
                 tasks: tasks.clone(),
             };
-        let no_filters = || Filters {
-            domain: Vec::new(),
-            ip: Vec::new(),
-        };
+        let no_filters = || Filters::default();
         let events = &deps.events;
         let plain = |clients| {
             let parts = parts(clients, Vec::new(), no_filters(), false, Vec::new(), config);
@@ -401,19 +635,20 @@ impl Resolver {
                 dial: builder.shared,
                 scripts: crate::scripted::ScriptAnswers::new(deps.scripts),
                 mesh: deps.mesh.clone(),
+                via: None,
                 own,
             }));
         }
 
-        let default_clients = builder.clients(&config.default_nameserver, false)?;
+        let default_clients = builder.clients(&config.default_nameserver, false, None)?;
         let default = plain(default_clients);
         builder.bootstrap = Some(Arc::clone(&default));
 
         let respect = config.respect_rules;
-        let main_clients = builder.clients(&config.nameserver, respect)?;
+        let main_clients = builder.clients(&config.nameserver, respect, None)?;
         let main_policy =
             builder.policy(&config.nameserver_policy, respect, "dns.nameserver-policy")?;
-        let fallback = builder.clients(&config.fallback, respect)?;
+        let fallback = builder.clients(&config.fallback, respect, None)?;
         let filters = fallback_filters(config, deps.rules.as_ref())?;
         let main = Group::new(
             parts(
@@ -430,7 +665,7 @@ impl Resolver {
         let proxy = if config.proxy_server_nameserver.is_empty() {
             None
         } else {
-            let clients = builder.clients(&config.proxy_server_nameserver, false)?;
+            let clients = builder.clients(&config.proxy_server_nameserver, false, None)?;
             let policy = builder.policy(
                 &config.proxy_server_nameserver_policy,
                 false,
@@ -445,7 +680,7 @@ impl Resolver {
         let direct = if config.direct_nameserver.is_empty() {
             None
         } else {
-            let clients = builder.clients(&config.direct_nameserver, false)?;
+            let clients = builder.clients(&config.direct_nameserver, false, None)?;
             let mut direct_parts =
                 parts(clients, Vec::new(), no_filters(), false, Vec::new(), config);
             if config.direct_nameserver_follow_policy {
@@ -454,7 +689,9 @@ impl Resolver {
             Some(Group::new(direct_parts, Arc::clone(&deps.events)))
         };
 
+        let via = builder.leaf_lookup(config, &deps, Arc::clone(&system), Arc::clone(&default));
         let resolver = Arc::new(Resolver {
+            via: Some(via),
             main,
             proxy,
             direct,

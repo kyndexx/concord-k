@@ -8,9 +8,12 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
+use concord_common::outbound::DnsLeaf;
 use concord_common::packet::PacketSession;
 use concord_common::sync::lock;
-use concord_common::{Address, BoxStream, InboundKind, io_error};
+use concord_common::{
+    Address, BoxStream, InboundKind, Network, OutboundKind, TunnelMode, io_error,
+};
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 
 use crate::flow::{FlowState, MeshUse};
@@ -169,10 +172,68 @@ impl UpstreamDialer for Dialing {
         dialed.map(|(stream, _)| stream)
     }
 
+    async fn connect_leaf(
+        &self,
+        leaf: &DnsLeaf,
+        target: &Address,
+        lookup: &dyn UpstreamLookup,
+    ) -> io::Result<BoxStream> {
+        let (held, _) = self.own(&leaf.name, target, Some(lookup))?;
+        // The leaf resolves the DoH host with the configured bootstrap before connecting.
+        let target = lookup.lookup(target).await?;
+        let exact = matches!(
+            held.runtime.outbounds.node(&leaf.name),
+            Some(concord_group::Node::Leaf(node))
+                if node.info().kind == OutboundKind::Leigod
+                    && node.info().addr.as_ref() == leaf.addr.as_ref()
+                    && node.info().name.as_ref() == leaf.name.as_ref()
+        );
+        if !exact {
+            return Err(io_error(format!(
+                "DNS lookup leaf {} does not name the asking Leigod node",
+                leaf.name
+            )));
+        }
+        let keep_rules = leaf_keeps_rules(self.mesh_use, held, &target).await?;
+        if keep_rules {
+            return self.connect(RESPECT_RULES, &target, lookup).await;
+        }
+        let (held, own) = self.own(&leaf.name, &target, Some(lookup))?;
+        let dialed = tcp::dial_inner(&held.inner, &held.runtime, own).await;
+        dialed.map(|(stream, _)| stream)
+    }
+
     async fn bind_udp(&self, via: &str, target: &Address) -> io::Result<Arc<dyn PacketSession>> {
         let (held, own) = self.own(via, target, None)?;
         tcp::associate_inner(&held.inner, &held.runtime, own).await
     }
+}
+
+/// Whether the query must keep its ordinary rules route instead of the asking leaf: direct and
+/// global modes, non-IPv4 or non-public upstream addresses, explicit rules (including REJECT),
+/// and a MATCH that already picks something other than DIRECT (a REJECT included) are left
+/// alone. Leigod accepts IPv4 targets only.
+async fn leaf_keeps_rules(mesh_use: MeshUse, held: &Held, target: &Address) -> io::Result<bool> {
+    if held.live.mode != TunnelMode::Rule {
+        return Ok(true);
+    }
+    let Some(ip) = target.ip() else {
+        return Ok(true);
+    };
+    let ip = concord_common::addr::unmap(ip);
+    if !ip.is_ipv4() || concord_common::addr::is_non_public(ip) {
+        return Ok(true);
+    }
+    let mut flow = tcp::inner_flow(target, Network::Tcp, None);
+    flow.mesh_use = mesh_use;
+    crate::flow::pre_handle(&mut flow, &held.runtime.dns).map_err(io_error)?;
+    let decision = tcp::route_traced(&held.runtime, &mut flow, &held.live).await?;
+    let explicit = decision
+        .rule
+        .as_ref()
+        .is_some_and(|rule| rule.type_name.as_ref() != "Match");
+    let direct = decision.leaf.info().kind.is_direct();
+    Ok(explicit || !direct)
 }
 
 pub(crate) struct Upstream<'a> {
