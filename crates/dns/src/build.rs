@@ -136,6 +136,7 @@ impl<'a> Builder<'a> {
         if let Some(client) = self.raw.get(&key) {
             return Ok(Arc::clone(client));
         }
+        let is_leaf = matches!(via, Via::Leaf(_));
         let connector = Arc::new(Connector::new(
             Arc::clone(&self.shared),
             via,
@@ -178,7 +179,7 @@ impl<'a> Builder<'a> {
                 };
                 if h3_only {
                     Arc::new(Doh3Client::new(target, connector, &params).map_err(failed)?)
-                } else if secure && self.prefer_h3 {
+                } else if secure && self.prefer_h3 && !is_leaf {
                     let h3 = Arc::new(
                         Doh3Client::new(h3_target(), Arc::clone(&connector), &params)
                             .map_err(failed)?,
@@ -208,9 +209,7 @@ impl<'a> Builder<'a> {
         leaf: Option<&DnsLeaf>,
     ) -> Result<ClientRef, DnsError> {
         let via = match leaf {
-            Some(leaf) if implicit_main_doh(up, respect_rules, self.prefer_h3) => {
-                Via::Leaf(leaf.clone())
-            }
+            Some(leaf) if implicit_leaf_upstream(up, respect_rules) => Via::Leaf(leaf.clone()),
             _ => Via::from_fragment(up.proxy.as_deref(), respect_rules),
         };
         let raw = self.raw_client(up, via)?;
@@ -235,10 +234,20 @@ impl<'a> Builder<'a> {
         respect_rules: bool,
         what: &str,
     ) -> Result<Vec<PolicyItem>, DnsError> {
+        self.policy_with(entries, respect_rules, what, None)
+    }
+
+    fn policy_with(
+        &mut self,
+        entries: &[PolicyEntry],
+        respect_rules: bool,
+        what: &str,
+        leaf: Option<&DnsLeaf>,
+    ) -> Result<Vec<PolicyItem>, DnsError> {
         let mut items = Vec::new();
         let mut trie: Option<DomainTrie<Vec<ClientRef>>> = None;
         for (index, entry) in entries.iter().enumerate() {
-            let clients = self.clients(&entry.servers, respect_rules, None)?;
+            let clients = self.clients(&entry.servers, respect_rules, leaf)?;
             let matcher = match &entry.key {
                 PolicyKey::Domain(pattern) => {
                     trie.get_or_insert_with(DomainTrie::new)
@@ -258,19 +267,18 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// A main DoH entry is carried by the asking Leigod leaf only when respect-rules chose it
-/// implicitly: no explicit fragment, HTTPS over TCP, a public IPv4 or host target, and not a
-/// local or private resolver.
-fn implicit_main_doh(up: &Upstream, respect_rules: bool, prefer_h3: bool) -> bool {
+/// A DoH/DoT entry is carried by the asking Leigod leaf only when respect-rules chose it
+/// implicitly: no explicit fragment, HTTPS or TLS over TCP (not explicit `#h3=true`), a public
+/// IPv4 or host target, and not a local or private resolver.
+fn implicit_leaf_upstream(up: &Upstream, respect_rules: bool) -> bool {
     respect_rules
-        && up.scheme == UpstreamScheme::Https
+        && matches!(up.scheme, UpstreamScheme::Https | UpstreamScheme::Tls)
         && up.proxy.is_none()
-        && !prefer_h3
         && !Params(up).is_true("h3")
-        && supported_doh_host(&up.host)
+        && supported_leaf_host(&up.host)
 }
 
-fn supported_doh_host(host: &str) -> bool {
+fn supported_leaf_host(host: &str) -> bool {
     let host = host.trim_matches(['[', ']']);
     match host.parse::<IpAddr>() {
         Ok(ip @ IpAddr::V4(_)) => !concord_common::addr::is_non_public(ip),
@@ -338,7 +346,14 @@ impl ViaLookup {
             && config
                 .nameserver
                 .iter()
-                .any(|up| implicit_main_doh(up, config.respect_rules, config.prefer_h3));
+                .chain(config.fallback.iter())
+                .chain(
+                    config
+                        .nameserver_policy
+                        .iter()
+                        .flat_map(|entry| &entry.servers),
+                )
+                .any(|up| implicit_leaf_upstream(up, config.respect_rules));
         ViaLookup {
             cache: ViaCache::new(&config),
             config,
@@ -399,7 +414,8 @@ impl ViaLookup {
 
     pub(crate) fn reset_clients(&self) {
         let alive: Vec<_> = {
-            let state = lock(&self.groups);
+            let mut state = lock(&self.groups);
+            state.alive.retain(|weak| weak.strong_count() > 0);
             state.alive.iter().filter_map(Weak::upgrade).collect()
         };
         for entry in alive {
@@ -426,8 +442,13 @@ fn build_via_group(via: &ViaLookup, leaf: &DnsLeaf) -> Result<Arc<ViaEntry>, Dns
     );
     let respect = config.respect_rules;
     let main = builder.clients(&config.nameserver, respect, Some(leaf))?;
-    let policy = builder.policy(&config.nameserver_policy, respect, "dns.nameserver-policy")?;
-    let fallback = builder.clients(&config.fallback, respect, None)?;
+    let policy = builder.policy_with(
+        &config.nameserver_policy,
+        respect,
+        "dns.nameserver-policy",
+        Some(leaf),
+    )?;
+    let fallback = builder.clients(&config.fallback, respect, Some(leaf))?;
     let filters = fallback_filters(config, rules)?;
     let parts = GroupParts {
         main,

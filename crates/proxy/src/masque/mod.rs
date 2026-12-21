@@ -192,13 +192,16 @@ pub(crate) fn build(
     }
     Ok(Arc::new(Masque {
         shared: Arc::new(Shared {
-            info: info(
-                egress.name().clone(),
-                OutboundKind::Masque,
-                &opts.server,
-                opts.port,
-                udp,
-            ),
+            info: OutboundInfo {
+                dialer_proxy: egress.via().map(Arc::from),
+                ..info(
+                    egress.name().clone(),
+                    OutboundKind::Masque,
+                    &opts.server,
+                    opts.port,
+                    udp,
+                )
+            },
             dns: crate::wireguard::dns::RemoteDns::new(config.dns.clone(), true),
             egress,
             config,

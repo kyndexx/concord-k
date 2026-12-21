@@ -540,7 +540,7 @@ impl Mesh {
         self.drained().await;
     }
 
-    fn outbound_for(&self, slot: TailnetSlot) -> Arc<dyn Outbound> {
+    fn outbound_for(&self, slot: TailnetSlot, dialer_proxy: Option<Arc<str>>) -> Arc<dyn Outbound> {
         Arc::new(TailscaleOutbound {
             slot,
             platform: self.platform.clone(),
@@ -551,6 +551,7 @@ impl Mesh {
                 udp: true,
                 provider: None,
                 ip_version: IpVersion::Dual,
+                dialer_proxy,
             },
         })
     }
@@ -867,13 +868,19 @@ mod tests {
             test_platform(),
             Tasks::current(Default::default(), Default::default()),
         );
-        let spec = sample_spec(&mesh, true).await;
+        let staged = mesh
+            .stage(&base_config(true), Path::new("/tmp/ts-state"), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(staged.outbound.info().dialer_proxy.as_deref(), Some("hop"));
+        let spec = staged.token.into_spec(test_env(), SockOpts::default());
         assert_eq!(
             mesh.reconcile(ReconcileGoal::ConfigureStopped(spec)).await,
             ReconcileOutcome::Applied
         );
         assert!(mesh.configured());
         assert!(!mesh.running());
+        assert_eq!(mesh.outbound().info().dialer_proxy.as_deref(), Some("hop"));
         let env = test_env();
         let cx = DialCx::new(&env, Initiator::Direct, None);
         let err = mesh
@@ -883,6 +890,16 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+
+        let no_via = TailscaleMesh {
+            dialer_proxy: String::new(),
+            ..base_config(true)
+        };
+        let staged = mesh
+            .stage(&no_via, Path::new("/tmp/ts-state"), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(staged.outbound.info().dialer_proxy, None);
     }
 
     #[tokio::test]

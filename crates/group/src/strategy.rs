@@ -110,14 +110,16 @@ impl Strategy {
                 let mut index = first;
                 for _ in 1..MAX_RETRY {
                     if alive(index) {
-                        if cached.is_none() || index != first {
+                        if touch && (cached.is_none() || index != first) {
                             cache.set(key, index);
                         }
                         return index;
                     }
                     index = jump_hash(key.wrapping_add(nanos()), length);
                 }
-                cache.set(key, 0);
+                if touch {
+                    cache.set(key, 0);
+                }
                 0
             }
         }

@@ -217,6 +217,18 @@ async fn echo_in(env: &DialEnv, outbound: &dyn Outbound, target: Address, size: 
 }
 
 #[tokio::test]
+async fn wireguard_info_exposes_dialer_proxy_without_changing_ip_version() {
+    let public = PublicKey::from(&secret(2));
+    let node = client(
+        51820,
+        &public,
+        json!({"dialer-proxy": "accel", "ip-version": "ipv4"}),
+    );
+    assert_eq!(node.info().dialer_proxy.as_deref(), Some("accel"));
+    assert_eq!(node.info().ip_version, IpVersion::Dual);
+}
+
+#[tokio::test]
 async fn tcp_echoes_through_the_tunnel() {
     let (_server, outbound) = setup(json!({})).await;
     let target = Address::new(&SERVER_TUNNEL_IP.to_string(), 7);

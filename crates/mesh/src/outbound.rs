@@ -637,6 +637,7 @@ mod tests {
             udp: true,
             provider: None,
             ip_version: IpVersion::Dual,
+            dialer_proxy: None,
         }
     }
 

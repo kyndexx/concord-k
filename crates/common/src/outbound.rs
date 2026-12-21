@@ -138,6 +138,8 @@ pub struct OutboundInfo {
     pub provider: Option<Arc<str>>,
     /// The node's `ip-version`, which also picks the address a UDP destination resolves to.
     pub ip_version: IpVersion,
+    /// The node or group this outbound dials through, when `dialer-proxy` is configured.
+    pub dialer_proxy: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]

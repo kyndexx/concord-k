@@ -573,6 +573,7 @@ async fn a_server_lookup_concord_rejected_is_not_a_peer_refusing() {
             udp: true,
             provider: None,
             ip_version: concord_common::IpVersion::Dual,
+            dialer_proxy: None,
         },
         egress: crate::node::Egress::new("vpn", &concord_config::proxy::CommonOpts::default()),
         config: std::sync::Arc::new(config(|opts| opts.server = "vpn.test".into())),

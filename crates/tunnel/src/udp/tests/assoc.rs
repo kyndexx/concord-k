@@ -439,6 +439,7 @@ async fn a_dial_that_finishes_as_its_association_closes_leaks_no_socket() {
             udp: true,
             provider: None,
             ip_version: concord_common::IpVersion::Dual,
+            dialer_proxy: None,
         },
         assoc: Mutex::new(None),
         wire: Mutex::new(Some(Arc::new(ProbeWire(rig.probe.clone())))),

@@ -411,6 +411,95 @@ async fn tls_hostname_is_verified_and_wrong_certificate_fails_without_fallback()
     assert_eq!(good.hits.load(Ordering::SeqCst), 1);
 }
 
+async fn serve_dot(
+    name: &'static str,
+    handler: DohHandler,
+) -> (DohTls, rustls::pki_types::CertificateDer<'static>) {
+    let made = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+    let cert = made.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.into())
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, handler, counter) =
+                (acceptor.clone(), Arc::clone(&handler), Arc::clone(&counter));
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                while let Ok(len) = tls.read_u16().await {
+                    let mut buf = vec![0u8; usize::from(len)];
+                    if tls.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    let Ok(req) = Message::from_vec(&buf) else {
+                        break;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let Some(resp) = handler(&req) else {
+                        break;
+                    };
+                    let body = resp.to_vec().unwrap();
+                    if tls
+                        .write_u16(u16::try_from(body.len()).unwrap())
+                        .await
+                        .is_err()
+                        || tls.write_all(&body).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (DohTls { addr, hits }, cert)
+}
+
+#[tokio::test]
+async fn dot_tls_hostname_is_verified_and_wrong_certificate_fails_without_fallback() {
+    let (good, good_cert) =
+        serve_dot("dot.test", answer_with(Ipv4Addr::new(198, 51, 100, 13))).await;
+    let (wrong, wrong_cert) =
+        serve_dot("wrong.test", answer_with(Ipv4Addr::new(198, 51, 100, 14))).await;
+    let trust = TrustStore::new(&[], vec![good_cert, wrong_cert]);
+    let dialer = MapDialer::new(HashMap::from([("dot.test", wrong.addr)]));
+    let url = format!("tls://dot.test:{}", wrong.addr.port());
+    let resolver = resolver_with(&doh_config(&[url]), trust.clone(), dialer.clone());
+    let err = via_lookup(&resolver, "wrong.dot.test", &leaf("lg", "lg.test:443"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("certificate")
+            || err.to_string().to_lowercase().contains("cert")
+            || err.to_string().contains("handshake"),
+        "{err}"
+    );
+    assert_eq!(wrong.hits.load(Ordering::SeqCst), 0);
+
+    let dialer = MapDialer::new(HashMap::from([("dot.test", good.addr)]));
+    let url = format!("tls://dot.test:{}", good.addr.port());
+    let resolver = resolver_with(&doh_config(&[url]), trust, dialer.clone());
+    assert_eq!(
+        via_lookup(&resolver, "good.dot.test", &leaf("lg", "lg.test:443"))
+            .await
+            .unwrap(),
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 13))]
+    );
+    assert_eq!(good.hits.load(Ordering::SeqCst), 1);
+    assert!(dialer.hits().iter().all(|(via, _)| via == "lg"));
+}
+
 struct RecordingResolver {
     via_calls: Mutex<Vec<(String, Initiator, IpVersion, DnsLeaf)>>,
     lookup_calls: Mutex<Vec<(String, Initiator, IpVersion)>>,

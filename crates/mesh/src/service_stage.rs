@@ -151,7 +151,9 @@ impl Mesh {
             }
         };
         let claims: Arc<dyn MeshClaims> = Arc::new(ScopedClaims::new(slot.clone()));
-        let outbound = self.outbound_for(slot.clone());
+        let dialer_proxy = (!identity.config.dialer_proxy.is_empty())
+            .then(|| Arc::from(identity.config.dialer_proxy.as_str()));
+        let outbound = self.outbound_for(slot.clone(), dialer_proxy);
         Ok(Staged {
             token: StagedToken {
                 owner_id: self.inner.id,

@@ -71,6 +71,7 @@ impl Egress {
     ) -> OutboundInfo {
         OutboundInfo {
             ip_version: self.version,
+            dialer_proxy: self.via.clone(),
             ..info(self.name.clone(), kind, server, port, udp)
         }
     }
@@ -179,6 +180,7 @@ pub(crate) fn info(
         udp,
         provider: None,
         ip_version: IpVersion::Dual,
+        dialer_proxy: None,
     }
 }
 

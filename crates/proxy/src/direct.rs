@@ -108,5 +108,6 @@ pub(crate) fn info(name: impl Into<Arc<str>>, kind: OutboundKind) -> OutboundInf
         udp: true,
         provider: None,
         ip_version: concord_common::IpVersion::Dual,
+        dialer_proxy: None,
     }
 }

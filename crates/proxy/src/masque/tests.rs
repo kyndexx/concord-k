@@ -195,6 +195,18 @@ async fn masque_h3_and_h2_carry_tcp_through_a_bbr_ip_stack() {
 }
 
 #[tokio::test]
+async fn masque_info_exposes_dialer_proxy_without_changing_ip_version() {
+    let server = fixture::h3_server(false, 200).await;
+    let node = client(
+        &server,
+        "h3",
+        json!({"dialer-proxy": "accel", "ip-version": "ipv4"}),
+    );
+    assert_eq!(node.info().dialer_proxy.as_deref(), Some("accel"));
+    assert_eq!(node.info().ip_version, concord_common::IpVersion::Dual);
+}
+
+#[tokio::test]
 async fn masque_l4_reuses_h3_streams_and_preserves_half_close_but_rejects_udp() {
     let server = fixture::h3_server(true, 200).await;
     let node = client(&server, "h3-l4proxy", json!({"ip":"", "ipv6":""}));

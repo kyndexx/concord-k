@@ -155,6 +155,7 @@ impl NodeFactory for SpyFactory {
                 udp: false,
                 provider: None,
                 ip_version: IpVersion::Dual,
+                dialer_proxy: None,
             },
             resets: self.0.clone(),
         })

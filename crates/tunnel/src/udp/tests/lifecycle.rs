@@ -456,6 +456,7 @@ impl GateOutbound {
                 udp: true,
                 provider: None,
                 ip_version: IpVersion::Dual,
+                dialer_proxy: None,
             },
             dials: AtomicUsize::new(0),
             targets: Mutex::default(),
@@ -496,6 +497,11 @@ impl GateOutbound {
         let mut node = Arc::into_inner(Self::node(name, false)).unwrap();
         node.info.kind = kind;
         Arc::new(node)
+    }
+
+    pub(crate) fn with_dialer_proxy(mut self: Arc<Self>, via: &str) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().info.dialer_proxy = Some(Arc::from(via));
+        self
     }
 }
 
@@ -602,12 +608,23 @@ impl NodeFactory for StaticFactory {
         &self,
         def: &concord_config::proxy::ProxyDef,
     ) -> Result<Arc<dyn Outbound>, BuildFailure> {
-        Ok(match &def.kind {
+        let mut node = match &def.kind {
             concord_config::proxy::ProxyKind::Leigod(opts) => {
                 GateOutbound::leigod(&def.name, &format!("{}:{}", opts.server, opts.port))
             }
+            concord_config::proxy::ProxyKind::Socks5(opts) => {
+                let mut node = GateOutbound::node(&def.name, false);
+                Arc::get_mut(&mut node).unwrap().info.addr =
+                    Arc::from(format!("{}:{}", opts.server, opts.port));
+                node
+            }
             _ => GateOutbound::node(&def.name, false),
-        })
+        };
+        if !def.common.dialer_proxy.is_empty() {
+            let inner = Arc::get_mut(&mut node).unwrap();
+            inner.info.dialer_proxy = Some(Arc::from(def.common.dialer_proxy.as_str()));
+        }
+        Ok(node)
     }
 
     fn build_map(
@@ -662,13 +679,33 @@ fn test_runtime_joined(
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
     sniffer: Dispatcher,
-    mut profile: concord_config::Profile,
+    profile: concord_config::Profile,
     mesh: Option<Arc<dyn MeshClaims>>,
 ) -> Arc<Runtime> {
     let extra_builtins: Vec<Arc<dyn Outbound>> = mesh
         .iter()
         .map(|_| GateOutbound::node(TAILSCALE, false) as Arc<dyn Outbound>)
         .collect();
+    test_runtime_with_extras(
+        tunnel,
+        inner,
+        outbound,
+        sniffer,
+        profile,
+        mesh,
+        extra_builtins,
+    )
+}
+
+pub(crate) fn test_runtime_with_extras(
+    tunnel: &Tunnel,
+    inner: &Arc<Inner>,
+    outbound: Arc<dyn Outbound>,
+    sniffer: Dispatcher,
+    mut profile: concord_config::Profile,
+    mesh: Option<Arc<dyn MeshClaims>>,
+    extra_builtins: Vec<Arc<dyn Outbound>>,
+) -> Arc<Runtime> {
     let platform: Arc<dyn Platform> = Arc::new(NativePlatform::new());
     let sockets: Arc<dyn concord_common::SocketFactory> =
         Arc::new(concord_net::Sockets::new(platform.clone()));

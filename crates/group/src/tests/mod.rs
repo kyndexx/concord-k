@@ -99,6 +99,7 @@ impl FakeNode {
                 udp,
                 provider: None,
                 ip_version: concord_common::IpVersion::Dual,
+                dialer_proxy: None,
             },
             behavior,
         })

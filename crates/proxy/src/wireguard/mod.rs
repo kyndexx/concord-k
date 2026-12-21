@@ -196,13 +196,16 @@ fn construct(def: &ProxyDef, opts: &WireGuardOpts, tasks: Tasks) -> Result<WireG
         .first()
         .ok_or_else(|| BuildError::invalid("wireguard: server or peers must be set"))?;
     let egress = Egress::new(&def.name, &def.common);
-    let info = info(
-        egress.name().clone(),
-        OutboundKind::WireGuard,
-        &first.server,
-        first.port,
-        def.common.udp,
-    );
+    let info = OutboundInfo {
+        dialer_proxy: egress.via().map(Arc::from),
+        ..info(
+            egress.name().clone(),
+            OutboundKind::WireGuard,
+            &first.server,
+            first.port,
+            def.common.udp,
+        )
+    };
     Ok(WireGuard {
         shared: Arc::new(Shared {
             info,

@@ -18,7 +18,15 @@ impl Mesh {
     }
 
     pub fn outbound(self: &Arc<Self>) -> Arc<dyn Outbound> {
-        self.outbound_for((**self.inner.active.load()).clone())
+        let current = lock(&self.inner.current);
+        let slot = (**self.inner.active.load()).clone();
+        let dialer_proxy = current
+            .spec
+            .as_ref()
+            .filter(|spec| spec.slot().same_slot(&slot))
+            .and_then(crate::TailscaleSpec::via_proxy);
+        drop(current);
+        self.outbound_for(slot, dialer_proxy)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {

@@ -104,7 +104,7 @@ pub(crate) async fn passing<T>(
 pub(crate) enum Via {
     Direct,
     Named(String),
-    /// An implicit main DoH upstream carried through the Leigod leaf that asked for the lookup.
+    /// An implicit DoH/DoT upstream carried through the Leigod leaf that asked for the lookup.
     Leaf(DnsLeaf),
     Rules,
 }
@@ -466,7 +466,7 @@ impl Connector {
             if matches!(tunnel, Tunnel::Leaf(_)) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "a DNS leaf carries TCP DoH only",
+                    "a DNS leaf carries TCP DoH/DoT only",
                 ));
             }
             let session =
@@ -494,7 +494,7 @@ impl Connector {
             if matches!(tunnel, Tunnel::Leaf(_)) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "a DNS leaf carries TCP DoH only",
+                    "a DNS leaf carries TCP DoH/DoT only",
                 ));
             }
             let dest = Address::Socket(peer);

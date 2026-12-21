@@ -289,3 +289,548 @@ async fn a_leaf_lookup_keeps_match_reject() {
         .unwrap();
     assert!(err.to_string().contains("udp-only gate REJECT"), "{err}");
 }
+
+fn chain_runtime(
+    mode: TunnelMode,
+    rules: &str,
+    outer: &str,
+    accel: &str,
+    global: &str,
+) -> (Tunnel, Arc<Runtime>, Arc<GateOutbound>) {
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let profile = concord_config::load_str(
+        &format!(
+            "proxies:\n\
+             - {{name: {LEAF}, type: leigod, server: 198.51.100.1, port: 443, username: tester, password: 0123456789abcdef}}\n\
+             - {{name: lg2, type: leigod, server: 198.51.100.2, port: 443, username: tester, password: 0123456789abcdef}}\n\
+             - {{name: other, type: socks5, server: 198.51.100.3, port: 1080}}\n\
+             - {{name: hk, type: vless, server: hk.node.test, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, dialer-proxy: Accel}}\n\
+             - {{name: outer_hop, type: socks5, server: 198.51.100.4, port: 1080, dialer-proxy: hk}}\n\
+             - {{name: cyc_a, type: socks5, server: 198.51.100.5, port: 1080, dialer-proxy: CycB}}\n\
+             - {{name: cyc_b, type: socks5, server: 198.51.100.6, port: 1080, dialer-proxy: CycA}}\n\
+             proxy-groups:\n\
+             - {{name: Accel, type: select, proxies: [{accel}, {LEAF}, lg2]}}\n\
+             - {{name: CycA, type: select, proxies: [cyc_a, DIRECT]}}\n\
+             - {{name: CycB, type: select, proxies: [cyc_b, DIRECT]}}\n\
+             - {{name: Outer, type: select, proxies: [{outer}, DIRECT, hk, {LEAF}, lg2, other, outer_hop, cyc_a, REJECT, REJECT-DROP]}}\n\
+             - {{name: GLOBAL, type: select, proxies: [{global}, DIRECT, hk, {LEAF}, lg2, REJECT]}}\n\
+             rules: {rules}\n"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        tunnel.inner(),
+        direct.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+    );
+    tunnel.set_live(LiveOptions {
+        mode,
+        ..Default::default()
+    });
+    (tunnel, runtime, direct)
+}
+
+async fn leaf_dial_err(
+    mode: TunnelMode,
+    rules: &str,
+    outer: &str,
+    accel: &str,
+    global: &str,
+    target: Address,
+) -> String {
+    let (_tunnel, runtime, _direct) = chain_runtime(mode, rules, outer, accel, global);
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    dialer
+        .connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap)
+        .await
+        .err()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn match_outer_carries_doh_on_asking_leaf_and_keeps_reject() {
+    let target = Address::new("192.0.2.2", 443);
+    for (outer, accel, expected) in [
+        ("hk", LEAF, "udp-only gate lg"),
+        ("lg2", LEAF, "udp-only gate lg"),
+        ("other", LEAF, "udp-only gate lg"),
+        ("REJECT", LEAF, "udp-only gate REJECT"),
+        ("REJECT-DROP", LEAF, "udp-only gate REJECT-DROP"),
+    ] {
+        let err = leaf_dial_err(
+            TunnelMode::Rule,
+            "['MATCH,Outer']",
+            outer,
+            accel,
+            "DIRECT",
+            target.clone(),
+        )
+        .await;
+        assert!(err.contains(expected), "outer={outer}: got {err}");
+    }
+}
+
+#[tokio::test]
+async fn explicit_rule_breaks_leaf_and_leigod_dependencies_and_keeps_independent_targets() {
+    let target = Address::new("192.0.2.2", 443);
+    let rules = "['IP-CIDR,192.0.2.2/32,Outer','MATCH,DIRECT']";
+    for (outer, accel, expected) in [
+        ("hk", LEAF, "udp-only gate lg"),
+        ("outer_hop", LEAF, "udp-only gate lg"),
+        ("outer_hop", "lg2", "udp-only gate lg"),
+        ("cyc_a", LEAF, "udp-only gate lg"),
+        ("other", LEAF, "udp-only gate other"),
+        ("lg2", LEAF, "udp-only gate lg2"),
+        (LEAF, LEAF, "udp-only gate lg"),
+    ] {
+        let err = leaf_dial_err(
+            TunnelMode::Rule,
+            rules,
+            outer,
+            accel,
+            "DIRECT",
+            target.clone(),
+        )
+        .await;
+        assert!(err.contains(expected), "outer={outer}: got {err}");
+    }
+
+    // When lg2 is already in THROUGH, carrying DoH through it would recurse; use asking leaf.
+    let (_tunnel, runtime, _direct) = chain_runtime(TunnelMode::Rule, rules, "lg2", LEAF, "DIRECT");
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let through: Arc<[concord_common::dial::DnsHop]> =
+        Arc::from([concord_common::dial::DnsHop::Outbound(Arc::from("lg2"))]);
+    let err = concord_common::dial::THROUGH
+        .scope(
+            through,
+            dialer.connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("udp-only gate lg"), "got {err}");
+}
+
+struct ClaimingMesh;
+
+#[async_trait]
+impl concord_common::mesh::MeshClaims for ClaimingMesh {
+    fn name(&self, _host: &str) -> concord_common::mesh::NameClaim {
+        concord_common::mesh::NameClaim::No
+    }
+
+    fn addr(&self, ip: std::net::IpAddr) -> Option<Arc<str>> {
+        (ip == "192.0.2.2".parse::<std::net::IpAddr>().unwrap()).then(|| Arc::from("peer"))
+    }
+
+    fn subnet(&self, _ip: std::net::IpAddr) -> Option<Arc<str>> {
+        None
+    }
+
+    fn has_subnets(&self) -> bool {
+        false
+    }
+
+    async fn answer(&self, _host: &str, _query: &[u8]) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::NotConnected.into())
+    }
+
+    async fn settled(&self) {}
+}
+
+#[tokio::test]
+async fn tailscale_leaf_and_claim_keep_rules_and_tailscale_hop_to_leigod_breaks_loop() {
+    use crate::udp::tests::lifecycle::test_runtime_with_extras;
+    use concord_common::mesh::TAILSCALE;
+
+    let target = Address::new("192.0.2.2", 443);
+
+    // 1. Direct Tailscale leaf keeps its route.
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let ts = GateOutbound::kind(TAILSCALE, OutboundKind::Tailscale);
+    let ts_profile = concord_config::load_str(
+        &format!(
+            "mesh:\n  tailscale: {{enable: true}}\n\
+             proxies:\n  - {{name: {LEAF}, type: leigod, server: 198.51.100.1, port: 443, username: tester, password: 0123456789abcdef}}\n\
+             rules: ['MATCH,{TAILSCALE}']\n"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_extras(
+        &tunnel,
+        tunnel.inner(),
+        direct.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        ts_profile,
+        None,
+        vec![ts],
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let err = dialer
+        .connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("udp-only gate TAILSCALE"), "{err}");
+
+    // 2. Mesh-claimed IP keeps its Tailscale route.
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let ts = GateOutbound::kind(TAILSCALE, OutboundKind::Tailscale);
+    let runtime = test_runtime_with_extras(
+        &tunnel,
+        tunnel.inner(),
+        direct.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+        leaf_profile("['MATCH,DIRECT']"),
+        Some(Arc::new(ClaimingMesh)),
+        vec![ts],
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let err = dialer
+        .connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("udp-only gate TAILSCALE"), "{err}");
+
+    // 3. Explicit rule hitting a node whose dialer-proxy hops through TAILSCALE to Leigod breaks loop.
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let ts = GateOutbound::kind(TAILSCALE, OutboundKind::Tailscale).with_dialer_proxy("Accel");
+    let profile = concord_config::load_str(
+        &format!(
+            "mesh:\n  tailscale: {{enable: true, dialer-proxy: Accel}}\n\
+             proxies:\n\
+             - {{name: {LEAF}, type: leigod, server: 198.51.100.1, port: 443, username: tester, password: 0123456789abcdef}}\n\
+             - {{name: over_ts, type: socks5, server: 198.51.100.4, port: 1080, dialer-proxy: {TAILSCALE}}}\n\
+             proxy-groups:\n\
+             - {{name: Accel, type: select, proxies: [{LEAF}]}}\n\
+             rules: ['IP-CIDR,192.0.2.2/32,over_ts','MATCH,DIRECT']\n"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_extras(
+        &tunnel,
+        tunnel.inner(),
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+        None,
+        vec![ts],
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let err = dialer
+        .connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("udp-only gate lg"), "{err}");
+
+    // 4. TAILSCALE (no host:port addr) -> load-balance group conservatively breaks loop.
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let ts = GateOutbound::kind(TAILSCALE, OutboundKind::Tailscale).with_dialer_proxy("TsLb");
+    let profile = concord_config::load_str(
+        &format!(
+            "mesh:\n  tailscale: {{enable: true, dialer-proxy: TsLb}}\n\
+             proxies:\n\
+             - {{name: {LEAF}, type: leigod, server: 198.51.100.1, port: 443, username: tester, password: 0123456789abcdef}}\n\
+             - {{name: other, type: socks5, server: 198.51.100.3, port: 1080}}\n\
+             - {{name: over_ts, type: socks5, server: 198.51.100.4, port: 1080, dialer-proxy: {TAILSCALE}}}\n\
+             proxy-groups:\n\
+             - {{name: TsLb, type: load-balance, strategy: consistent-hashing, proxies: [other, {LEAF}], url: 'http://a.test/'}}\n\
+             rules: ['IP-CIDR,192.0.2.2/32,over_ts','MATCH,DIRECT']\n"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_extras(
+        &tunnel,
+        tunnel.inner(),
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+        None,
+        vec![ts],
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let err = dialer
+        .connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("udp-only gate lg"), "{err}");
+}
+
+#[tokio::test]
+async fn long_dialer_proxy_chain_past_bound_falls_back_to_asking_leaf() {
+    let mut proxies = format!(
+        "- {{name: {LEAF}, type: leigod, server: 198.51.100.1, port: 443, username: tester, password: 0123456789abcdef}}\n"
+    );
+    for i in 0..17 {
+        let next = if i == 0 {
+            "DIRECT".to_string()
+        } else {
+            format!("hop_{}", i - 1)
+        };
+        proxies.push_str(&format!(
+            "- {{name: hop_{i}, type: socks5, server: 198.51.100.{}, port: 1080, dialer-proxy: {next}}}\n",
+            10 + i
+        ));
+    }
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let profile = concord_config::load_str(
+        &format!("proxies:\n{proxies}rules: ['IP-CIDR,192.0.2.2/32,hop_16','MATCH,DIRECT']\n"),
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        tunnel.inner(),
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let target = Address::new("192.0.2.2", 443);
+    let err = dialer
+        .connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("udp-only gate lg"), "{err}");
+}
+
+#[tokio::test]
+async fn explicit_rule_previews_load_balance_dialer_proxy_with_node_server_address() {
+    let target = Address::new("192.0.2.2", 443);
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let profile = concord_config::load_str(
+        &format!(
+            "proxies:\n\
+             - {{name: {LEAF}, type: leigod, server: 198.51.100.1, port: 443, username: tester, password: 0123456789abcdef}}\n\
+             - {{name: other, type: socks5, server: 198.51.100.3, port: 1080}}\n\
+             - {{name: entry, type: socks5, server: entry-a.test, port: 1080, dialer-proxy: lb}}\n\
+             proxy-groups:\n\
+             - {{name: lb, type: load-balance, strategy: consistent-hashing, proxies: [{LEAF}, other], url: 'http://a.test/'}}\n\
+             rules: ['IP-CIDR,192.0.2.2/32,entry','MATCH,DIRECT']\n"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        tunnel.inner(),
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    // Pick a server host whose consistent-hashing bucket differs from the DoH target IP.
+    let doh_meta = tcp::inner_flow(&target, Network::Tcp, None).meta;
+    let pick_for = |dst: &Address| match runtime.outbounds.preview(
+        "lb",
+        &concord_common::FlowMeta {
+            dst: dst.clone(),
+            ..doh_meta.clone()
+        },
+        dst.domain(),
+    ) {
+        concord_group::Resolved::Route { leaf, .. } => leaf.info().name.to_string(),
+        _ => panic!("expected route"),
+    };
+    let doh_pick = pick_for(&target);
+    let mut picked_host = None;
+    for i in 0..64 {
+        let candidate = format!("entry-{i}.test");
+        let dst = Address::new(&candidate, 1080);
+        if pick_for(&dst) != doh_pick {
+            picked_host = Some(candidate);
+            break;
+        }
+    }
+    let picked_host = picked_host.expect("found host hashing differently from DoH target");
+    // Rebuild with the chosen host so previewing with node addr diverges from previewing with DoH IP.
+    let (want_host, want_err) = if doh_pick == "other" {
+        (picked_host, "udp-only gate lg")
+    } else {
+        (picked_host, "udp-only gate entry")
+    };
+    let table = ConnTable::new(Arc::new(NullSink), crate::test_tasks());
+    let tunnel = Tunnel::new(table, LoopbackGuard::new(false), crate::test_tasks());
+    let direct = GateOutbound::direct(true);
+    let profile = concord_config::load_str(
+        &format!(
+            "proxies:\n\
+             - {{name: {LEAF}, type: leigod, server: 198.51.100.1, port: 443, username: tester, password: 0123456789abcdef}}\n\
+             - {{name: other, type: socks5, server: 198.51.100.3, port: 1080}}\n\
+             - {{name: entry, type: socks5, server: {want_host}, port: 1080, dialer-proxy: lb}}\n\
+             proxy-groups:\n\
+             - {{name: lb, type: load-balance, strategy: consistent-hashing, proxies: [{LEAF}, other], url: 'http://a.test/'}}\n\
+             rules: ['IP-CIDR,192.0.2.2/32,entry','MATCH,DIRECT']\n"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        tunnel.inner(),
+        direct,
+        Dispatcher::new(DispatcherConfig::default()),
+        profile,
+    );
+    tunnel.set_live(LiveOptions {
+        mode: TunnelMode::Rule,
+        ..Default::default()
+    });
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let err = dialer
+        .connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.contains(want_err),
+        "doh_pick={doh_pick}, host={want_host}: got {err}"
+    );
+}
+
+#[tokio::test]
+async fn global_and_direct_modes_carry_doh_on_asking_leaf_with_safety_checks() {
+    let target = Address::new("192.0.2.2", 443);
+    for (global, expected) in [
+        ("hk", "udp-only gate lg"),
+        ("DIRECT", "udp-only gate lg"),
+        ("REJECT", "udp-only gate REJECT"),
+    ] {
+        let err = leaf_dial_err(
+            TunnelMode::Global,
+            "['MATCH,DIRECT']",
+            "DIRECT",
+            LEAF,
+            global,
+            target.clone(),
+        )
+        .await;
+        assert!(err.contains(expected), "global={global}: got {err}");
+    }
+
+    let err = leaf_dial_err(
+        TunnelMode::Direct,
+        "['MATCH,REJECT']",
+        "REJECT",
+        LEAF,
+        "REJECT",
+        target,
+    )
+    .await;
+    assert!(err.contains("udp-only gate lg"), "direct mode: {err}");
+
+    let local = Address::new("192.168.1.5", 443);
+    let err = leaf_dial_err(
+        TunnelMode::Direct,
+        "['MATCH,REJECT']",
+        "REJECT",
+        LEAF,
+        "REJECT",
+        local,
+    )
+    .await;
+    assert!(err.contains("udp-only gate DIRECT"), "direct local: {err}");
+
+    let v6 = Address::new("2001:db8::2", 443);
+    let err = leaf_dial_err(
+        TunnelMode::Direct,
+        "['MATCH,REJECT']",
+        "REJECT",
+        LEAF,
+        "REJECT",
+        v6,
+    )
+    .await;
+    assert!(err.contains("udp-only gate DIRECT"), "direct v6: {err}");
+}
+
+#[tokio::test]
+async fn through_containing_rules_still_allows_local_and_explicit_direct_fallback() {
+    let through: Arc<[concord_common::dial::DnsHop]> = Arc::from([
+        concord_common::dial::DnsHop::Outbound(Arc::from(RESPECT_RULES)),
+        concord_common::dial::DnsHop::Outbound(Arc::from(LEAF)),
+    ]);
+
+    let (_tunnel, runtime, direct) = rule_runtime("['MATCH,Outer']");
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let local = Address::new("192.168.1.5", 443);
+    let err = concord_common::dial::THROUGH
+        .scope(
+            through.clone(),
+            dialer.connect_leaf(&leaf(LEAF_ADDR), &local, &Bootstrap),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("udp-only gate DIRECT"), "{err}");
+    assert_eq!(lock(&direct.targets).as_slice(), &[local]);
+
+    let (_tunnel, runtime, direct) = rule_runtime("['IP-CIDR,192.0.2.2/32,DIRECT','MATCH,Outer']");
+    let dialer = runtime.upstreams.general().upgrade().unwrap().begin();
+    let target = Address::new("192.0.2.2", 443);
+    let err = concord_common::dial::THROUGH
+        .scope(
+            through,
+            dialer.connect_leaf(&leaf(LEAF_ADDR), &target, &Bootstrap),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("udp-only gate DIRECT"), "{err}");
+    assert_eq!(lock(&direct.targets).as_slice(), &[target]);
+}

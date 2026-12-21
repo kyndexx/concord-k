@@ -194,7 +194,7 @@ impl UpstreamDialer for Dialing {
                 leaf.name
             )));
         }
-        let keep_rules = leaf_keeps_rules(self.mesh_use, held, &target).await?;
+        let keep_rules = leaf_keeps_rules(self.mesh_use, held, leaf, &target).await?;
         if keep_rules {
             return self.connect(RESPECT_RULES, &target, lookup).await;
         }
@@ -209,14 +209,16 @@ impl UpstreamDialer for Dialing {
     }
 }
 
-/// Whether the query must keep its ordinary rules route instead of the asking leaf: direct and
-/// global modes, non-IPv4 or non-public upstream addresses, explicit rules (including REJECT),
-/// and a MATCH that already picks something other than DIRECT (a REJECT included) are left
-/// alone. Leigod accepts IPv4 targets only.
-async fn leaf_keeps_rules(mesh_use: MeshUse, held: &Held, target: &Address) -> io::Result<bool> {
-    if held.live.mode != TunnelMode::Rule {
-        return Ok(true);
-    }
+/// Whether the query keeps its rules route instead of the asking leaf: non-IPv4 or non-public
+/// addresses (Leigod accepts IPv4 only), REJECT/REJECT-DROP, Tailscale or mesh-claimed targets,
+/// and in rule mode an explicit rule whose target is DIRECT or an outbound that does not depend
+/// on the asking leaf, an active `THROUGH` hop, or a `dialer-proxy` hop to Leigod.
+async fn leaf_keeps_rules(
+    mesh_use: MeshUse,
+    held: &Held,
+    leaf: &DnsLeaf,
+    target: &Address,
+) -> io::Result<bool> {
     let Some(ip) = target.ip() else {
         return Ok(true);
     };
@@ -227,13 +229,103 @@ async fn leaf_keeps_rules(mesh_use: MeshUse, held: &Held, target: &Address) -> i
     let mut flow = tcp::inner_flow(target, Network::Tcp, None);
     flow.mesh_use = mesh_use;
     crate::flow::pre_handle(&mut flow, &held.runtime.dns).map_err(io_error)?;
-    let decision = tcp::route_traced(&held.runtime, &mut flow, &held.live).await?;
+    let decision = crate::route::route(
+        &mut flow,
+        &held.runtime,
+        &held.live,
+        concord_group::Touch::No,
+    )
+    .await?;
+    if matches!(
+        decision.leaf.info().kind,
+        OutboundKind::Reject | OutboundKind::RejectDrop | OutboundKind::Tailscale
+    ) || decision.claim.is_some()
+    {
+        return Ok(true);
+    }
+    if held.live.mode != TunnelMode::Rule {
+        return Ok(false);
+    }
     let explicit = decision
         .rule
         .as_ref()
         .is_some_and(|rule| rule.type_name.as_ref() != "Match");
-    let direct = decision.leaf.info().kind.is_direct();
-    Ok(explicit || !direct)
+    if !explicit {
+        return Ok(false);
+    }
+    if decision.leaf.info().kind.is_direct() {
+        return Ok(true);
+    }
+    Ok(!depends_on_leaf_or_leigod(
+        held,
+        &flow,
+        leaf,
+        decision.leaf.as_ref(),
+    ))
+}
+
+fn depends_on_leaf_or_leigod(
+    held: &Held,
+    flow: &FlowState,
+    asking: &DnsLeaf,
+    start: &dyn concord_common::Outbound,
+) -> bool {
+    let through = concord_common::dial::THROUGH
+        .try_with(Arc::clone)
+        .unwrap_or_else(|_| Arc::from([]));
+    let in_through = |name: &str| {
+        through.iter().any(|hop| match hop {
+            concord_common::dial::DnsHop::Outbound(hop) => hop.as_ref() == name,
+            concord_common::dial::DnsHop::Listener(_) => false,
+        })
+    };
+    let mut seen = Vec::<Arc<str>>::new();
+    let mut info = start.info().clone();
+    // Bounded inline walk (avoids adding an unregistered const under xtask::tunables).
+    for depth in 0..16 {
+        if info.name.as_ref() == asking.name.as_ref() && info.addr.as_ref() == asking.addr.as_ref()
+        {
+            return true;
+        }
+        if in_through(info.name.as_ref()) {
+            return true;
+        }
+        if depth >= 1 && info.kind == OutboundKind::Leigod {
+            return true;
+        }
+        if seen.iter().any(|prev| Arc::ptr_eq(prev, &info.name)) {
+            return true;
+        }
+        seen.push(info.name.clone());
+        let Some(next_name) = info.dialer_proxy.as_deref() else {
+            return false;
+        };
+        // Match Outbounds::dial_target by previewing against the node's own server address.
+        let next = concord_common::addr::split_host_port(&info.addr).map(|(host, port)| {
+            let mut meta = flow.meta.clone();
+            meta.dst = Address::new(host, port);
+            meta
+        });
+        let (meta, host) = match &next {
+            Some(meta) => (meta, meta.dst.domain()),
+            None => {
+                if let Some(group) = held.runtime.outbounds.group(next_name)
+                    && !matches!(group.policy(), concord_group::Policy::Select { .. })
+                {
+                    return true;
+                }
+                (&flow.meta, flow.rule_host().map(AsRef::as_ref))
+            }
+        };
+        match held.runtime.outbounds.preview(next_name, meta, host) {
+            concord_group::Resolved::Route { leaf, .. }
+            | concord_group::Resolved::Rematch(leaf) => {
+                info = leaf.info().clone();
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub(crate) struct Upstream<'a> {
