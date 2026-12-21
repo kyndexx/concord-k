@@ -3,11 +3,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use async_trait::async_trait;
 use concord_common::outbound::DnsLeaf;
-use concord_common::stream_buffer::COPY_BUFFER_SIZE;
+use concord_common::stream::{BoxRead, BoxWrite};
+use concord_common::stream_buffer::{self, COPY_BUFFER_SIZE, OwnedDrain, StreamBuffer};
 use concord_common::{
     Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, Outbound, OutboundInfo,
     OutboundKind, PacketBuf, PacketSession, Stream, UdpIp,
@@ -175,10 +176,12 @@ impl Outbound for Leigod {
         let mut stream = self.link.open(cx).await?;
         let frame = self.request(0x01, ip, port)?;
         stream.write_all(&frame).await?;
+        stream.flush().await?;
         let _ = read_reply(&mut stream).await?;
         Ok(Box::new(XorStream {
             inner: stream,
             scratch: Vec::new(),
+            owned_write: OwnedDrain::default(),
         }))
     }
 
@@ -194,6 +197,7 @@ impl Outbound for Leigod {
         let mut control = self.link.open(cx).await?;
         let frame = self.request(0x03, Ipv4Addr::new(8, 8, 8, 8), 53)?;
         control.write_all(&frame).await?;
+        control.flush().await?;
         let [s0, s1, s2, s3, p0, p1] = read_reply(&mut control).await?;
         let session = [s0, s1, s2, s3];
         if session == [0; 4] {
@@ -416,9 +420,51 @@ impl Opener for LeigodUdp {
     }
 }
 
+fn xor_in_place(buf: &mut [u8]) {
+    for byte in buf {
+        *byte ^= 0x01;
+    }
+}
+
+fn xor_write(
+    scratch: &mut Vec<u8>,
+    buf: &[u8],
+    write: impl FnOnce(&[u8]) -> Poll<io::Result<usize>>,
+) -> Poll<io::Result<usize>> {
+    if buf.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    let take = buf.len().min(COPY_BUFFER_SIZE);
+    if scratch.len() < take {
+        if take > COPY_BUFFER_SIZE / 2 && scratch.capacity() < take {
+            scratch.reserve_exact(COPY_BUFFER_SIZE - scratch.len());
+        }
+        scratch.resize(take, 0);
+    }
+    let Some(chunk) = buf.get(..take) else {
+        return Poll::Ready(Ok(0));
+    };
+    let Some(out) = scratch.get_mut(..take) else {
+        return Poll::Ready(Ok(0));
+    };
+    for (dst, src) in out.iter_mut().zip(chunk) {
+        *dst = *src ^ 0x01;
+    }
+    write(out)
+}
+
 struct XorStream {
     inner: BoxStream,
     scratch: Vec<u8>,
+    owned_write: OwnedDrain,
+}
+
+impl XorStream {
+    fn poll_drain_owned(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let inner = &mut self.inner;
+        self.owned_write
+            .poll_drain(|buffer| inner.poll_write_buffer(cx, buffer))
+    }
 }
 
 impl AsyncRead for XorStream {
@@ -437,41 +483,108 @@ impl AsyncWrite for XorStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
         let this = self.get_mut();
-        let take = buf.len().min(COPY_BUFFER_SIZE);
-        if this.scratch.len() < take {
-            if take > COPY_BUFFER_SIZE / 2 && this.scratch.capacity() < take {
-                this.scratch
-                    .reserve_exact(COPY_BUFFER_SIZE - this.scratch.len());
-            }
-            this.scratch.resize(take, 0);
-        }
-        let Some(chunk) = buf.get(..take) else {
-            return Poll::Ready(Ok(0));
-        };
-        let Some(out) = this.scratch.get_mut(..take) else {
-            return Poll::Ready(Ok(0));
-        };
-        for (dst, src) in out.iter_mut().zip(chunk) {
-            *dst = *src ^ 0x01;
-        }
-        Pin::new(&mut this.inner).poll_write(cx, out)
+        ready!(this.poll_drain_owned(cx))?;
+        let inner = &mut this.inner;
+        xor_write(&mut this.scratch, buf, |out| {
+            Pin::new(&mut *inner).poll_write(cx, out)
+        })
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain_owned(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain_owned(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
 impl Stream for XorStream {
-    concord_common::stream_policy!(default: all);
+    concord_common::stream_policy!(inner;
+        forward: read_requirements, write_requirements, poll_read_buffer, peer_addr;
+        own: into_split, poll_write_buffer;
+        default: tcp, needs_handshake, direct, into_tcp);
+
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        let XorStream {
+            inner,
+            scratch,
+            owned_write,
+        } = *self;
+        let (read, write) = inner.into_split();
+        (
+            read,
+            Box::new(XorWrite {
+                inner: write,
+                scratch,
+                owned_write,
+            }),
+        )
+    }
+
+    fn poll_write_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut StreamBuffer,
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_drain_owned(cx))?;
+        let len = buffer.len();
+        if len == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        xor_in_place(buffer.as_mut_slice());
+        self.owned_write.start(buffer);
+        if let Poll::Ready(Err(err)) = self.poll_drain_owned(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Poll::Ready(Ok(len))
+    }
+}
+
+struct XorWrite {
+    inner: BoxWrite,
+    scratch: Vec<u8>,
+    owned_write: OwnedDrain,
+}
+
+impl XorWrite {
+    fn poll_drain_owned(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let inner = &mut self.inner;
+        self.owned_write
+            .poll_drain(|buffer| stream_buffer::poll_write_buffer(&mut *inner, cx, buffer))
+    }
+}
+
+impl AsyncWrite for XorWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain_owned(cx))?;
+        let inner = &mut this.inner;
+        xor_write(&mut this.scratch, buf, |out| {
+            Pin::new(&mut *inner).poll_write(cx, out)
+        })
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain_owned(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_drain_owned(cx))?;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
 }
 
 pub(crate) fn build(

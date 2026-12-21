@@ -300,6 +300,7 @@ async fn xor_stream_handles_short_writes_backpressure_and_reads_unchanged() {
     let mut stream = XorStream {
         inner: Box::new(near),
         scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
     };
     let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
     let payload_len = payload.len();
@@ -332,6 +333,7 @@ async fn xor_stream_handles_short_writes_backpressure_and_reads_unchanged() {
     let mut stream = XorStream {
         inner: Box::new(near),
         scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
     };
     far.write_all(&[0x00, 0x01, 0xfe, 0xff]).await.unwrap();
     let mut raw = [0u8; 4];
@@ -426,6 +428,7 @@ async fn xor_stream_grows_lazily_and_stays_bounded_across_64kib() {
     let mut stream = XorStream {
         inner: Box::new(sink),
         scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
     };
     let mut offset = 0usize;
     for (index, &len) in steps.iter().enumerate() {
@@ -469,6 +472,7 @@ async fn xor_stream_short_pending_writes_preserve_output_past_64kib() {
     let mut stream = XorStream {
         inner: Box::new(sink),
         scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
     };
     stream.write_all(&payload).await.unwrap();
     stream.flush().await.unwrap();
@@ -493,6 +497,7 @@ async fn xor_stream_does_not_double_capacity_from_32767_to_32768() {
     let mut stream = XorStream {
         inner: Box::new(sink),
         scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
     };
     stream.write_all(&payload[..first]).await.unwrap();
     assert!(
@@ -1112,4 +1117,622 @@ async fn udp_hints_use_core_resolution_and_reject_ipv6_only_targets() {
         "an IPv6-only UDP target opened a control connection"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn xor_stream_poll_write_buffer_pending_and_short_writes_never_double_xor() {
+    use concord_common::stream_buffer::{BufferRequirements, ReadBufferOptions, StreamBuffer};
+    use std::collections::VecDeque;
+    use std::task::Poll;
+
+    fn make_buf(data: &[u8]) -> StreamBuffer {
+        let req = BufferRequirements {
+            mtu: data.len(),
+            front: 0,
+            rear: 0,
+        };
+        let mut buf = ReadBufferOptions::for_copy(BufferRequirements::default(), req)
+            .unwrap()
+            .take();
+        buf.spare_mut()[..data.len()].copy_from_slice(data);
+        buf.advance(data.len()).unwrap();
+        buf
+    }
+
+    struct ScriptedSink {
+        steps: VecDeque<Option<usize>>,
+        written: Vec<u8>,
+        flushed: usize,
+        shutdown: bool,
+        waker: Option<std::task::Waker>,
+    }
+
+    struct SinkHandle(Arc<Mutex<ScriptedSink>>);
+
+    impl AsyncRead for SinkHandle {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for SinkHandle {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut st = self.0.lock().unwrap();
+            match st.steps.pop_front() {
+                Some(None) => {
+                    st.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+                Some(Some(limit)) => {
+                    let take = buf.len().min(limit);
+                    st.written.extend_from_slice(&buf[..take]);
+                    Poll::Ready(Ok(take))
+                }
+                None => {
+                    st.written.extend_from_slice(buf);
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0.lock().unwrap().flushed += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.0.lock().unwrap().shutdown = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for SinkHandle {
+        concord_common::stream_policy!(default: all);
+    }
+
+    let make_stream = |steps: Vec<Option<usize>>| {
+        let state = Arc::new(Mutex::new(ScriptedSink {
+            steps: steps.into(),
+            written: Vec::new(),
+            flushed: 0,
+            shutdown: false,
+            waker: None,
+        }));
+        let stream = XorStream {
+            inner: Box::new(SinkHandle(Arc::clone(&state))),
+            scratch: Vec::new(),
+            owned_write: OwnedDrain::default(),
+        };
+        (stream, state)
+    };
+
+    let xor = |data: &[u8]| data.iter().map(|b| b ^ 0x01).collect::<Vec<_>>();
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // Repeated Pending + short writes on poll_write_buffer followed by poll_write/flush/shutdown.
+    for follow in ["write", "flush", "shutdown"] {
+        let (mut stream, state) = make_stream(vec![None, Some(2), None, Some(3), None]);
+        let mut buf = make_buf(b"abcdefg");
+        assert!(matches!(
+            stream.poll_write_buffer(&mut cx, &mut buf),
+            Poll::Ready(Ok(7))
+        ));
+        assert_eq!(buf.len(), 0);
+        assert!(state.lock().unwrap().written.is_empty());
+
+        match follow {
+            "write" => {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_write(&mut cx, b"XY"),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_write(&mut cx, b"XY"),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_write(&mut cx, b"XY"),
+                    Poll::Ready(Ok(2))
+                ));
+                assert_eq!(state.lock().unwrap().written, xor(b"abcdefgXY"));
+            }
+            "flush" => {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_flush(&mut cx),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_flush(&mut cx),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_flush(&mut cx),
+                    Poll::Ready(Ok(()))
+                ));
+                let st = state.lock().unwrap();
+                assert_eq!(st.written, xor(b"abcdefg"));
+                assert_eq!(st.flushed, 1);
+            }
+            _ => {
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_shutdown(&mut cx),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_shutdown(&mut cx),
+                    Poll::Pending
+                ));
+                assert!(matches!(
+                    Pin::new(&mut stream).poll_shutdown(&mut cx),
+                    Poll::Ready(Ok(()))
+                ));
+                let st = state.lock().unwrap();
+                assert_eq!(st.written, xor(b"abcdefg"));
+                assert!(st.shutdown);
+            }
+        }
+    }
+
+    // Undrained poll_write_buffer survives into_split() and drains in order before XorWrite ops.
+    let (mut stream, state) = make_stream(vec![None, Some(4), None]);
+    let mut buf = make_buf(b"hello-world");
+    assert!(matches!(
+        stream.poll_write_buffer(&mut cx, &mut buf),
+        Poll::Ready(Ok(11))
+    ));
+    let (_read, mut write) = Box::new(stream).into_split();
+    assert!(matches!(
+        Pin::new(&mut write).poll_write(&mut cx, b"!"),
+        Poll::Pending
+    ));
+    assert!(matches!(
+        Pin::new(&mut write).poll_write(&mut cx, b"!"),
+        Poll::Ready(Ok(1))
+    ));
+    assert!(matches!(
+        Pin::new(&mut write).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        Pin::new(&mut write).poll_shutdown(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let st = state.lock().unwrap();
+    assert_eq!(st.written, xor(b"hello-world!"));
+    assert_eq!(st.flushed, 1);
+    assert!(st.shutdown);
+    drop(st);
+
+    // Interleaved poll_write_buffer: second frame waits and is not XORed before first drains.
+    let (mut stream, state) = make_stream(vec![None, Some(3), None, None]);
+    let mut first = make_buf(b"FIRST");
+    assert!(matches!(
+        stream.poll_write_buffer(&mut cx, &mut first),
+        Poll::Ready(Ok(5))
+    ));
+    let mut second = make_buf(b"SECOND");
+    assert!(matches!(
+        stream.poll_write_buffer(&mut cx, &mut second),
+        Poll::Pending
+    ));
+    assert_eq!(second.as_slice(), b"SECOND");
+    assert!(matches!(
+        stream.poll_write_buffer(&mut cx, &mut second),
+        Poll::Pending
+    ));
+    assert_eq!(second.as_slice(), b"SECOND");
+    assert!(matches!(
+        stream.poll_write_buffer(&mut cx, &mut second),
+        Poll::Ready(Ok(6))
+    ));
+    assert_eq!(state.lock().unwrap().written, xor(b"FIRSTSECOND"));
+
+    // WriteZero from inner poll_write propagates as an error.
+    let (mut stream, _state) = make_stream(vec![Some(0)]);
+    let mut buf = make_buf(b"zero");
+    let Poll::Ready(Err(err)) = stream.poll_write_buffer(&mut cx, &mut buf) else {
+        panic!("expected WriteZero error");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xor_stream_into_split_duplex_and_half_close_backpressure() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let total = 2 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let srv_payload = payload.clone();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (mut sr, mut sw) = tcp.into_split();
+            let reader = tokio::spawn(async move {
+                let mut got = Vec::with_capacity(total);
+                sr.read_to_end(&mut got).await.unwrap();
+                got
+            });
+            sw.write_all(&srv_payload).await.unwrap();
+            sw.shutdown().await.unwrap();
+            reader.await.unwrap()
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream: BoxStream = Box::new(XorStream {
+            inner: Box::new(tcp),
+            scratch: Vec::new(),
+            owned_write: OwnedDrain::default(),
+        });
+        let (mut lr, mut lw) = stream.into_split();
+        let cli_payload = payload.clone();
+        let writer = tokio::spawn(async move {
+            for chunk in cli_payload.chunks(16 * 1024) {
+                lw.write_all(chunk).await.unwrap();
+            }
+            lw.shutdown().await.unwrap();
+        });
+        let mut down = Vec::with_capacity(total);
+        lr.read_to_end(&mut down).await.unwrap();
+        writer.await.unwrap();
+        let up = srv.await.unwrap();
+        assert_eq!(down, payload);
+        assert_eq!(up.len(), payload.len());
+        assert!(up.iter().zip(payload.iter()).all(|(a, b)| *a == (b ^ 0x01)));
+    })
+    .await
+    .expect("into_split duplex test timed out");
+}
+
+#[tokio::test]
+async fn xor_stream_forwards_policy_methods_and_hides_raw_tcp() {
+    use concord_common::stream_buffer::{BufferRequirements, ReadBufferOptions, StreamBuffer};
+    use std::task::Poll;
+
+    struct PolicyInner {
+        peer: SocketAddr,
+        read_req: BufferRequirements,
+        write_req: BufferRequirements,
+        read_data: Vec<u8>,
+        read_pos: usize,
+    }
+
+    impl AsyncRead for PolicyInner {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PolicyInner {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for PolicyInner {
+        concord_common::stream_policy!(
+            own: read_requirements, write_requirements, poll_read_buffer, peer_addr;
+            default: into_split, poll_write_buffer, tcp, needs_handshake, direct, into_tcp);
+
+        fn read_requirements(&self) -> BufferRequirements {
+            self.read_req
+        }
+
+        fn write_requirements(&self) -> BufferRequirements {
+            self.write_req
+        }
+
+        fn poll_read_buffer(
+            &mut self,
+            _cx: &mut Context<'_>,
+            options: ReadBufferOptions,
+        ) -> Poll<io::Result<StreamBuffer>> {
+            let mut buffer = options.take();
+            let take = (self.read_data.len() - self.read_pos).min(buffer.spare_mut().len());
+            buffer.spare_mut()[..take]
+                .copy_from_slice(&self.read_data[self.read_pos..self.read_pos + take]);
+            buffer.advance(take)?;
+            self.read_pos += take;
+            Poll::Ready(Ok(buffer))
+        }
+
+        fn peer_addr(&self) -> Option<SocketAddr> {
+            Some(self.peer)
+        }
+    }
+
+    let peer: SocketAddr = "198.51.100.42:443".parse().unwrap();
+    let read_req = BufferRequirements {
+        mtu: 1400,
+        front: 12,
+        rear: 4,
+    };
+    let write_req = BufferRequirements {
+        mtu: 1200,
+        front: 8,
+        rear: 16,
+    };
+    let mut stream = XorStream {
+        inner: Box::new(PolicyInner {
+            peer,
+            read_req,
+            write_req,
+            read_data: b"pong".to_vec(),
+            read_pos: 0,
+        }),
+        scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
+    };
+    assert_eq!(stream.peer_addr(), Some(peer));
+    assert_eq!(stream.read_requirements(), read_req);
+    assert_eq!(stream.write_requirements(), write_req);
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let opts = ReadBufferOptions::for_copy(read_req, write_req).unwrap();
+    let Poll::Ready(Ok(buf)) = stream.poll_read_buffer(&mut cx, opts) else {
+        panic!("expected ready buffer");
+    };
+    assert_eq!(buf.as_slice(), b"pong");
+    assert!(stream.tcp().is_none());
+    assert!(stream.direct().is_none());
+    assert!(Box::new(stream).into_tcp().is_err());
+
+    // Wrapping a real TcpStream must still hide tcp() and refuse into_tcp().
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client_res, _srv_res) =
+        tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let mut wrapped_tcp = XorStream {
+        inner: Box::new(client_res.unwrap()),
+        scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
+    };
+    assert!(wrapped_tcp.tcp().is_none());
+    assert!(wrapped_tcp.direct().is_none());
+    assert!(Box::new(wrapped_tcp).into_tcp().is_err());
+
+    // Wrapping a Stream whose direct() returns Some(...) must still return None.
+    struct DirectInner;
+    impl AsyncRead for DirectInner {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for DirectInner {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl concord_common::DirectIo for DirectInner {
+        fn poll_send_to(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _socket: &tokio::net::TcpStream,
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+        fn poll_recv_from(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _socket: &tokio::net::TcpStream,
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+    }
+    impl Stream for DirectInner {
+        concord_common::stream_policy!(
+            own: direct;
+            default: read_requirements, write_requirements, poll_read_buffer, peer_addr, into_split, poll_write_buffer, tcp, needs_handshake, into_tcp);
+        fn direct(&mut self) -> Option<&mut dyn concord_common::DirectIo> {
+            Some(self)
+        }
+    }
+    let mut direct_inner = DirectInner;
+    assert!(direct_inner.direct().is_some());
+    let mut wrapped_direct = XorStream {
+        inner: Box::new(direct_inner),
+        scratch: Vec::new(),
+        owned_write: OwnedDrain::default(),
+    };
+    assert!(wrapped_direct.direct().is_none());
+}
+
+#[tokio::test]
+async fn connect_and_associate_flush_handshake_through_buffered_dialer_proxy() {
+    use concord_common::NodeDialer;
+
+    struct BufferedStream {
+        inner: tokio::net::TcpStream,
+        pending: Vec<u8>,
+    }
+
+    impl AsyncRead for BufferedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for BufferedStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.get_mut().pending.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            while !this.pending.is_empty() {
+                let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.pending))?;
+                this.pending.drain(..n);
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.as_mut().poll_flush(cx))?;
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for BufferedStream {
+        concord_common::stream_policy!(default: all);
+    }
+
+    struct BufferedDialer(SocketAddr);
+
+    #[async_trait]
+    impl NodeDialer for BufferedDialer {
+        async fn dial_via(
+            &self,
+            _name: &str,
+            _cx: &DialCx<'_>,
+            _dst: &Address,
+        ) -> io::Result<BoxStream> {
+            let inner = tokio::net::TcpStream::connect(self.0).await?;
+            Ok(Box::new(BufferedStream {
+                inner,
+                pending: Vec::new(),
+            }))
+        }
+
+        async fn associate_via(
+            &self,
+            _name: &str,
+            _cx: &DialCx<'_>,
+            _hint: &Address,
+        ) -> io::Result<Arc<dyn PacketSession>> {
+            struct NoopSession;
+            impl PacketSession for NoopSession {
+                fn poll_send(
+                    &self,
+                    _cx: &mut Context<'_>,
+                    _pkt: &mut PacketBuf,
+                    _dst: &Address,
+                ) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+                fn poll_recv(
+                    &self,
+                    _cx: &mut Context<'_>,
+                    _buf: &mut PacketBuf,
+                ) -> Poll<io::Result<Address>> {
+                    Poll::Pending
+                }
+                fn close(&self) {}
+            }
+            Ok(Arc::new(NoopSession))
+        }
+    }
+
+    // TCP connect handshake must flush before waiting for reply.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let tcp_srv = tokio::spawn(async move {
+        let (mut control, _) = listener.accept().await.unwrap();
+        let expected = expected_request(0x01, Ipv4Addr::new(203, 0, 113, 9), 443);
+        read_request(&mut control, &expected).await;
+        control
+            .write_all(&encode_reply(0, 1, tail([1, 2, 3, 4], 80)))
+            .await
+            .unwrap();
+        hold_eof(control).await;
+    });
+    let node = json!({
+        "name": "lg", "type": "leigod", "server": "127.0.0.1", "port": addr.port(),
+        "username": USER, "password": PASS, "udp": true, "dialer-proxy": "buf",
+    });
+    let outbound = crate::testing::outbound(&node);
+    let env = DialEnv {
+        nodes: Arc::new(BufferedDialer(addr)),
+        ..test_env()
+    };
+    let cx = dial_cx(&env);
+    let stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        outbound.connect(&cx, &Address::new(DST, 443)),
+    )
+    .await
+    .expect("connect hung waiting for buffered handshake flush")
+    .unwrap();
+    drop(stream);
+    tcp_srv.abort();
+
+    // UDP associate control handshake must also flush before waiting for reply.
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let udp_srv = tokio::spawn(async move {
+        let (mut control, _) = listener.accept().await.unwrap();
+        let expected = expected_request(0x03, Ipv4Addr::new(8, 8, 8, 8), 53);
+        read_request(&mut control, &expected).await;
+        control
+            .write_all(&encode_reply(0, 1, tail([1, 2, 3, 4], udp_port)))
+            .await
+            .unwrap();
+        hold_eof(control).await;
+    });
+    let node = json!({
+        "name": "lg", "type": "leigod", "server": "127.0.0.1", "port": addr.port(),
+        "username": USER, "password": PASS, "udp": true, "dialer-proxy": "buf",
+    });
+    let outbound = crate::testing::outbound(&node);
+    let env = DialEnv {
+        nodes: Arc::new(BufferedDialer(addr)),
+        ..test_env()
+    };
+    let cx = dial_cx(&env);
+    let session = tokio::time::timeout(
+        Duration::from_secs(2),
+        outbound.associate(&cx, &Address::new(DST, 53)),
+    )
+    .await
+    .expect("associate hung waiting for buffered handshake flush")
+    .unwrap();
+    session.close();
+    udp_srv.abort();
 }
