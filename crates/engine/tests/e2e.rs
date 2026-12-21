@@ -56,6 +56,9 @@ mod provider_warnings;
 #[path = "e2e/dns_upstream.rs"]
 mod dns_upstream;
 
+#[path = "e2e/leigod_doh.rs"]
+mod leigod_doh;
+
 const PATIENCE: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
