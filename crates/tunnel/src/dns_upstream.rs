@@ -4,6 +4,7 @@
 //! resolver's config and the options that runtime runs under, and keeps both until it has
 //! dialed: a config that takes over meanwhile changes nothing for it.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -12,7 +13,7 @@ use concord_common::outbound::DnsLeaf;
 use concord_common::packet::PacketSession;
 use concord_common::sync::lock;
 use concord_common::{
-    Address, BoxStream, InboundKind, Network, OutboundKind, TunnelMode, io_error,
+    Address, BoxStream, InboundKind, Network, OutboundInfo, OutboundKind, TunnelMode, io_error,
 };
 use concord_dns::{RESPECT_RULES, UpstreamDialer, UpstreamLookup, UpstreamTunnel};
 
@@ -253,79 +254,220 @@ async fn leaf_keeps_rules(
     if !explicit {
         return Ok(false);
     }
-    if decision.leaf.info().kind.is_direct() {
-        return Ok(true);
-    }
-    Ok(!depends_on_leaf_or_leigod(
+    Ok(!target_depends(
         held,
         &flow,
         leaf,
+        &decision.target,
         decision.leaf.as_ref(),
     ))
 }
 
-fn depends_on_leaf_or_leigod(
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NodeKey {
+    Group(Arc<str>),
+    Leaf(Arc<str>, Arc<str>),
+}
+
+type StateKey = (NodeKey, bool);
+
+enum Target {
+    Leaf(OutboundInfo),
+    Group(Arc<concord_group::Group>),
+}
+
+struct Next {
+    target: Target,
+    deep: bool,
+}
+
+struct Frame {
+    key: StateKey,
+    children: std::vec::IntoIter<Next>,
+}
+
+fn target_of_node(node: &concord_group::Node) -> Target {
+    match node {
+        concord_group::Node::Leaf(leaf) => Target::Leaf(leaf.info().clone()),
+        concord_group::Node::Group(group) => Target::Group(group.clone()),
+    }
+}
+
+fn state_key(next: &Next) -> StateKey {
+    let key = match &next.target {
+        Target::Group(group) => NodeKey::Group(group.name().clone()),
+        Target::Leaf(info) => NodeKey::Leaf(info.name.clone(), info.addr.clone()),
+    };
+    (key, next.deep)
+}
+
+fn leaf_target_fallback(group: &Arc<concord_group::Group>, deep: bool) -> Next {
+    Next {
+        target: Target::Leaf(group.empty_fallback().info().clone()),
+        deep,
+    }
+}
+
+fn in_through(through: &[concord_common::dial::DnsHop], name: &str) -> bool {
+    through.iter().any(|hop| match hop {
+        concord_common::dial::DnsHop::Outbound(hop) => hop.as_ref() == name,
+        concord_common::dial::DnsHop::Listener(_) => false,
+    })
+}
+
+fn expand_state(
     held: &Held,
     flow: &FlowState,
     asking: &DnsLeaf,
-    start: &dyn concord_common::Outbound,
+    through: &[concord_common::dial::DnsHop],
+    state: &Next,
+) -> (Option<bool>, Vec<Next>) {
+    match &state.target {
+        Target::Leaf(info) => {
+            if (info.name.as_ref() == asking.name.as_ref()
+                && info.addr.as_ref() == asking.addr.as_ref())
+                || in_through(through, info.name.as_ref())
+                || (state.deep && info.kind == OutboundKind::Leigod)
+            {
+                (Some(true), Vec::new())
+            } else if let Some(next_name) = info.dialer_proxy.as_deref() {
+                match held.runtime.outbounds.node(next_name) {
+                    Some(child) => (
+                        None,
+                        vec![Next {
+                            target: target_of_node(&child),
+                            deep: true,
+                        }],
+                    ),
+                    None => (Some(false), Vec::new()),
+                }
+            } else {
+                (Some(false), Vec::new())
+            }
+        }
+        Target::Group(group) => match group.policy() {
+            concord_group::Policy::Relay => (Some(false), Vec::new()),
+            concord_group::Policy::Select { .. } => {
+                match group.pick(
+                    &flow.meta,
+                    flow.rule_host().map(AsRef::as_ref),
+                    concord_group::Touch::No,
+                ) {
+                    concord_group::Pick::Node(child) => (
+                        None,
+                        vec![Next {
+                            target: target_of_node(&child),
+                            deep: state.deep,
+                        }],
+                    ),
+                    concord_group::Pick::Rejected { .. } => (Some(false), Vec::new()),
+                }
+            }
+            concord_group::Policy::LoadBalance(_)
+            | concord_group::Policy::Smart { .. }
+            | concord_group::Policy::UrlTest { .. }
+            | concord_group::Policy::Fallback => {
+                let members = group.members();
+                let children = match members.emptiness() {
+                    concord_group::Emptiness::Quarantined => Vec::new(),
+                    concord_group::Emptiness::Fallback => {
+                        vec![leaf_target_fallback(group, state.deep)]
+                    }
+                    concord_group::Emptiness::NotEmpty if members.nodes().is_empty() => {
+                        vec![leaf_target_fallback(group, state.deep)]
+                    }
+                    concord_group::Emptiness::NotEmpty => members
+                        .nodes()
+                        .iter()
+                        .map(|member| Next {
+                            target: target_of_node(member),
+                            deep: state.deep,
+                        })
+                        .collect(),
+                };
+                if children.is_empty() {
+                    (Some(false), Vec::new())
+                } else {
+                    (None, children)
+                }
+            }
+        },
+    }
+}
+
+/// Iterative DFS over the dependency graph of a rule target and its dialer-proxy chains.
+/// A Select group picks as preview does; any other strategy may pick a different member
+/// when dialed with `Touch::Yes` or after a health change, so every candidate is checked.
+/// Shared groups are memoized, so work is bounded by the reachable outbound table.
+fn target_depends(
+    held: &Held,
+    flow: &FlowState,
+    asking: &DnsLeaf,
+    target: &str,
+    fallback: &dyn concord_common::Outbound,
 ) -> bool {
     let through = concord_common::dial::THROUGH
         .try_with(Arc::clone)
         .unwrap_or_else(|_| Arc::from([]));
-    let in_through = |name: &str| {
-        through.iter().any(|hop| match hop {
-            concord_common::dial::DnsHop::Outbound(hop) => hop.as_ref() == name,
-            concord_common::dial::DnsHop::Listener(_) => false,
-        })
+    let root = match held.runtime.outbounds.node(target) {
+        Some(node) => Next {
+            target: target_of_node(&node),
+            deep: false,
+        },
+        None => Next {
+            target: Target::Leaf(fallback.info().clone()),
+            deep: false,
+        },
     };
-    let mut seen = Vec::<Arc<str>>::new();
-    let mut info = start.info().clone();
-    // Bounded inline walk (avoids adding an unregistered const under xtask::tunables).
-    for depth in 0..16 {
-        if info.name.as_ref() == asking.name.as_ref() && info.addr.as_ref() == asking.addr.as_ref()
-        {
-            return true;
+    let mut done = HashMap::<StateKey, bool>::new();
+    let mut visiting = HashSet::<StateKey>::new();
+    let mut stack = Vec::<Frame>::new();
+    let mut next = Some(root);
+    let mut returned = None;
+    loop {
+        if let Some(result) = returned.take() {
+            if let Some(frame) = stack.last_mut() {
+                if result {
+                    let frame = stack.pop().expect("checked above");
+                    visiting.remove(&frame.key);
+                    done.insert(frame.key, true);
+                    returned = Some(true);
+                } else if let Some(child) = frame.children.next() {
+                    next = Some(child);
+                } else {
+                    let frame = stack.pop().expect("checked above");
+                    visiting.remove(&frame.key);
+                    done.insert(frame.key, false);
+                    returned = Some(false);
+                }
+                continue;
+            }
+            return result;
         }
-        if in_through(info.name.as_ref()) {
-            return true;
-        }
-        if depth >= 1 && info.kind == OutboundKind::Leigod {
-            return true;
-        }
-        if seen.iter().any(|prev| Arc::ptr_eq(prev, &info.name)) {
-            return true;
-        }
-        seen.push(info.name.clone());
-        let Some(next_name) = info.dialer_proxy.as_deref() else {
+        let Some(state) = next.take() else {
             return false;
         };
-        // Match Outbounds::dial_target by previewing against the node's own server address.
-        let next = concord_common::addr::split_host_port(&info.addr).map(|(host, port)| {
-            let mut meta = flow.meta.clone();
-            meta.dst = Address::new(host, port);
-            meta
-        });
-        let (meta, host) = match &next {
-            Some(meta) => (meta, meta.dst.domain()),
-            None => {
-                if let Some(group) = held.runtime.outbounds.group(next_name)
-                    && !matches!(group.policy(), concord_group::Policy::Select { .. })
-                {
-                    return true;
-                }
-                (&flow.meta, flow.rule_host().map(AsRef::as_ref))
-            }
-        };
-        match held.runtime.outbounds.preview(next_name, meta, host) {
-            concord_group::Resolved::Route { leaf, .. }
-            | concord_group::Resolved::Rematch(leaf) => {
-                info = leaf.info().clone();
-            }
-            _ => return false,
+        let key = state_key(&state);
+        if let Some(&cached) = done.get(&key) {
+            returned = Some(cached);
+            continue;
         }
+        if visiting.contains(&key) {
+            returned = Some(true);
+            continue;
+        }
+        let (immediate, children) = expand_state(held, flow, asking, &through, &state);
+        if let Some(result) = immediate {
+            done.insert(key, result);
+            returned = Some(result);
+            continue;
+        }
+        let mut children = children.into_iter();
+        let first = children.next().expect("nonempty children");
+        visiting.insert(key.clone());
+        stack.push(Frame { key, children });
+        next = Some(first);
     }
-    true
 }
 
 pub(crate) struct Upstream<'a> {
