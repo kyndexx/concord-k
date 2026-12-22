@@ -20,11 +20,14 @@ use concord_common::{
     Address, CoreError, DialCx, DialEnv, HostResolver, Initiator, IpVersion, LookupIps, Outbound,
     OutboundKind, PacketBuf, recv_packet,
 };
+use concord_config::{Capabilities, ProxyParse, parse_proxy};
+use concord_tls::TrustStore;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use super::*;
+use crate::ctx::BuildCtx;
 use crate::testing::test_env;
 
 const USER: &str = "tester";
@@ -79,6 +82,23 @@ fn outbound_node(port: u16, udp: bool) -> Value {
 
 fn client(port: u16) -> Arc<dyn Outbound> {
     crate::testing::outbound(&outbound_node(port, false))
+}
+
+fn concrete(port: u16, udp: bool) -> Arc<Leigod> {
+    let node = outbound_node(port, udp);
+    let ProxyParse::Ok(def) =
+        parse_proxy(node.as_object().unwrap(), &Capabilities::full()).unwrap()
+    else {
+        panic!("leigod node did not parse");
+    };
+    let concord_config::proxy::ProxyKind::Leigod(opts) = &def.kind else {
+        panic!("not a leigod node");
+    };
+    let ctx = BuildCtx::new(
+        TrustStore::new(b"", Vec::new()),
+        crate::testing::test_tasks(),
+    );
+    super::build_leigod(&def, opts, &ctx).unwrap()
 }
 
 fn dial_cx(env: &DialEnv) -> DialCx<'_> {
@@ -570,8 +590,57 @@ fn udp_headers_round_trip_and_reject_bad_input() {
     }
 }
 
+#[test]
+fn mapped_ipv4_addresses_are_treated_as_ipv4() {
+    let mapped = Address::Socket(SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped()),
+        53,
+    ));
+    assert_eq!(
+        socket_ipv4(&mapped).unwrap(),
+        (Ipv4Addr::new(203, 0, 113, 9), 53)
+    );
+    let found = LookupIps {
+        v4: Vec::new(),
+        v6: vec![IpAddr::V6(Ipv4Addr::new(203, 0, 113, 10).to_ipv6_mapped())],
+    };
+    assert_eq!(ipv4_answer(&found), Some(Ipv4Addr::new(203, 0, 113, 10)));
+    assert_eq!(ipv4_answer(&LookupIps::default()), None);
+}
+
+#[tokio::test]
+async fn mapped_ipv4_tcp_targets_use_the_ipv4_wire_address() {
+    let reply = encode_reply(0, 1, tail([198, 51, 100, 7], 8080));
+    let (port, server) = tcp_server(reply, false).await;
+    let outbound = client(port);
+    let env = test_env();
+    let cx = dial_cx(&env);
+    let mapped = Address::Socket(SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped()),
+        TCP_PORT,
+    ));
+    let stream = tokio::time::timeout(Duration::from_secs(2), outbound.connect(&cx, &mapped))
+        .await
+        .expect("mapped target connect timed out")
+        .unwrap();
+    drop(stream);
+    server.await.unwrap();
+}
+
+struct WakeSignal(tokio::sync::Notify);
+
+impl std::task::Wake for WakeSignal {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 struct UdpRig {
-    outbound: Arc<dyn Outbound>,
+    outbound: Arc<Leigod>,
     udp: UdpSocket,
     server: tokio::task::JoinHandle<()>,
 }
@@ -592,7 +661,7 @@ async fn udp_rig(session: [u8; 4]) -> UdpRig {
         hold_eof(control).await;
     });
     UdpRig {
-        outbound: crate::testing::outbound(&outbound_node(port, true)),
+        outbound: concrete(port, true),
         udp,
         server,
     }
@@ -651,6 +720,33 @@ async fn udp_associate_round_trips_headers_and_payloads() {
     let mut pkt = PacketBuf::from_slice(b"after-close");
     let err = session.send(&mut pkt, &hint).await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn mapped_ipv4_udp_targets_encode_as_ipv4() {
+    let rig = udp_rig([0x11, 0x22, 0x33, 0x44]).await;
+    let env = test_env();
+    let cx = dial_cx(&env);
+    let mapped = Address::Socket(SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped()),
+        53,
+    ));
+    let session = rig.outbound.associate(&cx, &mapped).await.unwrap();
+    let payload = b"mapped-udp";
+    let mut pkt = PacketBuf::from_slice(payload);
+    session.send(&mut pkt, &mapped).await.unwrap();
+    let mut buf = [0u8; 128];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), rig.udp.recv_from(&mut buf))
+        .await
+        .expect("mock relay did not receive the mapped datagram")
+        .unwrap();
+    let mut expected = vec![
+        0x01, 0x11, 0x22, 0x33, 0x44, 0x34, 0x00, 0x00, 0x00, 0x01, 203, 0, 113, 9, 0, 53,
+    ];
+    expected.extend_from_slice(payload);
+    assert_eq!(&buf[..n], expected.as_slice());
+    session.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rig.server).await;
 }
 
 #[tokio::test]
@@ -815,6 +911,163 @@ async fn udp_server_closing_control_retires_the_session() {
         closed,
         "a closed control connection did not retire the session"
     );
+}
+
+#[tokio::test]
+async fn control_eof_wakes_a_pending_recv_without_a_send() {
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let expected = expected_request(0x03, Ipv4Addr::new(8, 8, 8, 8), 53);
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut control, _) = listener.accept().await.unwrap();
+        read_request(&mut control, &expected).await;
+        control
+            .write_all(&encode_reply(0, 1, tail([1, 2, 3, 4], udp_port)))
+            .await
+            .unwrap();
+        let _ = close_rx.await;
+        drop(control);
+        let _ = udp;
+    });
+    let outbound = crate::testing::outbound(&outbound_node(port, true));
+    let env = test_env();
+    let cx = dial_cx(&env);
+    let session = outbound
+        .associate(&cx, &Address::new(DST, 53))
+        .await
+        .unwrap();
+    let signal = Arc::new(WakeSignal(tokio::sync::Notify::new()));
+    let waker = std::task::Waker::from(signal.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut buf = PacketBuf::take();
+    assert!(matches!(
+        session.poll_recv(&mut context, &mut buf),
+        Poll::Pending
+    ));
+    close_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), signal.0.notified())
+        .await
+        .expect("control EOF did not wake a pending recv");
+    let Poll::Ready(Err(err)) = session.poll_recv(&mut context, &mut buf) else {
+        panic!("recv did not fail after control EOF");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_a_session_wakes_a_pending_recv() {
+    let rig = udp_rig([0x11, 0x22, 0x33, 0x44]).await;
+    let env = test_env();
+    let cx = dial_cx(&env);
+    let session = rig
+        .outbound
+        .associate(&cx, &Address::new(DST, 53))
+        .await
+        .unwrap();
+    let signal = Arc::new(WakeSignal(tokio::sync::Notify::new()));
+    let waker = std::task::Waker::from(signal.clone());
+    let mut context = Context::from_waker(&waker);
+    let mut buf = PacketBuf::take();
+    assert!(matches!(
+        session.poll_recv(&mut context, &mut buf),
+        Poll::Pending
+    ));
+    session.close();
+    tokio::time::timeout(Duration::from_secs(2), signal.0.notified())
+        .await
+        .expect("close did not wake a pending recv");
+    let Poll::Ready(Err(err)) = session.poll_recv(&mut context, &mut buf) else {
+        panic!("recv did not fail after close");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    tokio::time::timeout(Duration::from_secs(2), rig.server)
+        .await
+        .expect("closing the session left the control connection open")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_pending_to_ready_recv_does_not_retain_wakers() {
+    let rig = udp_rig([0x11, 0x22, 0x33, 0x44]).await;
+    let env = test_env();
+    let cx = dial_cx(&env);
+    let dst = Address::new(DST, 53);
+    let session = rig.outbound.associate(&cx, &dst).await.unwrap();
+    let mut probe = PacketBuf::from_slice(b"probe");
+    session.send(&mut probe, &dst).await.unwrap();
+    let mut buf = [0u8; 128];
+    let (_, client_addr) =
+        tokio::time::timeout(Duration::from_secs(2), rig.udp.recv_from(&mut buf))
+            .await
+            .expect("mock relay did not see the probe")
+            .unwrap();
+    let mut reply = vec![0, 0, 0, 1, 198, 51, 100, 7, 0, 53];
+    reply.extend_from_slice(b"ok");
+    for _ in 0..8 {
+        let weak = {
+            let signal = Arc::new(WakeSignal(tokio::sync::Notify::new()));
+            let waker = std::task::Waker::from(signal.clone());
+            let weak = Arc::downgrade(&signal);
+            let mut context = Context::from_waker(&waker);
+            let mut pkt = PacketBuf::take();
+            assert!(matches!(
+                session.poll_recv(&mut context, &mut pkt),
+                Poll::Pending
+            ));
+            rig.udp.send_to(&reply, client_addr).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let mut pkt = PacketBuf::take();
+                    if let Poll::Ready(result) = session.poll_recv(&mut context, &mut pkt) {
+                        break result.map(|_| ());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("recv did not become ready")
+            .unwrap();
+            weak
+        };
+        assert!(
+            weak.upgrade().is_none(),
+            "a completed recv retained its waker"
+        );
+    }
+    session.close();
+    let _ = tokio::time::timeout(Duration::from_secs(2), rig.server).await;
+}
+
+#[tokio::test]
+async fn closed_and_dropped_udp_sessions_leave_the_tracked_list() {
+    let rig = udp_rig([0x11, 0x22, 0x33, 0x44]).await;
+    let env = test_env();
+    let cx = dial_cx(&env);
+    let dst = Address::new(DST, 53);
+    assert_eq!(rig.outbound.session_count(), 0);
+    let session = rig.outbound.associate(&cx, &dst).await.unwrap();
+    assert_eq!(rig.outbound.session_count(), 1);
+    session.close();
+    assert_eq!(rig.outbound.session_count(), 0, "close kept the weak entry");
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(2), rig.server)
+        .await
+        .expect("closing the session left the control connection open")
+        .unwrap();
+
+    let rig = udp_rig([0x55, 0x66, 0x77, 0x88]).await;
+    let session = rig.outbound.associate(&cx, &dst).await.unwrap();
+    assert_eq!(rig.outbound.session_count(), 1);
+    drop(session);
+    assert_eq!(rig.outbound.session_count(), 0, "drop kept the weak entry");
+    tokio::time::timeout(Duration::from_secs(2), rig.server)
+        .await
+        .expect("dropping the session left the control connection open")
+        .unwrap();
 }
 
 #[tokio::test]

@@ -279,6 +279,7 @@ struct LeigodStats {
     udp_opened: AtomicUsize,
     udp_closed: AtomicUsize,
     udp_packets: AtomicUsize,
+    udp_close: tokio::sync::Notify,
 }
 
 async fn mock_leigod(
@@ -386,9 +387,12 @@ async fn mock_leigod(
                     });
                     let mut sink = [0u8; 64];
                     loop {
-                        match client.read(&mut sink).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
+                        tokio::select! {
+                            read = client.read(&mut sink) => match read {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            },
+                            () = stats.udp_close.notified() => break,
                         }
                     }
                     relay_task.abort();
@@ -1470,5 +1474,62 @@ rules:
         .await
         .unwrap();
     round_trip(&mut stream).await;
+    rig.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leigod_udp_control_eof_retires_the_session_without_a_send() {
+    let topo = Topology::new().await;
+    let rules = format!(
+        "  - DST-PORT,{},加速节点\n  - MATCH,节点选择\n",
+        topo.udp_echo_2.port()
+    );
+    let config = topo.yaml("rule", &rules);
+    let rig = Rig::new();
+    let selected = BTreeMap::from([
+        ("节点选择".to_string(), "DIRECT".to_string()),
+        ("加速节点".to_string(), "LG-1".to_string()),
+    ]);
+    rig.apply_with(&config, selected).await.unwrap();
+    rig.engine.start_listeners().await;
+
+    let (_ctrl, relay) = socks5_udp_relay(rig.mixed).await;
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    socks5_udp_send(
+        &sock,
+        relay,
+        Some("lg-only.test"),
+        APP_IP,
+        topo.udp_echo_2.port(),
+        b"before",
+    )
+    .await;
+    socks5_udp_recv_set(&sock, &[b"before"]).await;
+    let udp_connections = || {
+        rig.engine
+            .connections()
+            .iter()
+            .filter(|record| {
+                record.meta.network == concord_common::Network::Udp
+                    && record.meta.dst_port == topo.udp_echo_2.port()
+            })
+            .count()
+    };
+    assert!(eventually(|| udp_connections() >= 1).await);
+    topo.lg1_stats.udp_close.notify_one();
+    assert!(
+        eventually(|| udp_connections() == 0).await,
+        "the UDP association stayed after the Leigod control connection closed"
+    );
+    socks5_udp_send(
+        &sock,
+        relay,
+        Some("lg-only.test"),
+        APP_IP,
+        topo.udp_echo_2.port(),
+        b"after",
+    )
+    .await;
+    socks5_udp_recv_set(&sock, &[b"after"]).await;
     rig.engine.shutdown().await;
 }

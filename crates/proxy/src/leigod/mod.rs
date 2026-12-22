@@ -10,10 +10,11 @@ use concord_common::outbound::DnsLeaf;
 use concord_common::stream::{BoxRead, BoxWrite};
 use concord_common::stream_buffer::{self, COPY_BUFFER_SIZE, OwnedDrain, StreamBuffer};
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, Outbound, OutboundInfo,
+    Address, BoxStream, CoreError, DialCx, Initiator, IpVersion, LookupIps, Outbound, OutboundInfo,
     OutboundKind, PacketBuf, PacketSession, Stream, UdpIp,
 };
 use concord_config::proxy::{LeigodOpts, ProxyDef, TlsOpts};
+use futures_util::task::AtomicWaker;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::AbortHandle;
 
@@ -39,13 +40,24 @@ fn ipv4_only() -> io::Error {
     )
 }
 
+fn ipv4_answer(found: &LookupIps) -> Option<Ipv4Addr> {
+    found
+        .v4
+        .iter()
+        .chain(&found.v6)
+        .find_map(|ip| match concord_common::addr::unmap(*ip) {
+            IpAddr::V4(ip) => Some(ip),
+            IpAddr::V6(_) => None,
+        })
+}
+
 async fn resolve_ipv4(
     cx: &DialCx<'_>,
     dst: &Address,
     leaf: &DnsLeaf,
 ) -> io::Result<(Ipv4Addr, u16)> {
     match dst {
-        Address::Socket(addr) => match addr.ip() {
+        Address::Socket(addr) => match concord_common::addr::unmap(addr.ip()) {
             IpAddr::V4(ip) => Ok((ip, addr.port())),
             IpAddr::V6(_) => Err(ipv4_only()),
         },
@@ -55,11 +67,7 @@ async fn resolve_ipv4(
                 .resolver
                 .lookup_via(host, IpVersion::Ipv4, cx.initiator, leaf)
                 .await?;
-            let ip = found.v4.iter().find_map(|ip| match ip {
-                IpAddr::V4(ip) => Some(*ip),
-                IpAddr::V6(_) => None,
-            });
-            let Some(ip) = ip else {
+            let Some(ip) = ipv4_answer(&found) else {
                 return Err(CoreError::IpNotFound(host.to_string()).into());
             };
             Ok((ip, *port))
@@ -69,7 +77,7 @@ async fn resolve_ipv4(
 
 fn socket_ipv4(dst: &Address) -> io::Result<(Ipv4Addr, u16)> {
     match dst {
-        Address::Socket(addr) => match addr.ip() {
+        Address::Socket(addr) => match concord_common::addr::unmap(addr.ip()) {
             IpAddr::V4(ip) => Ok((ip, addr.port())),
             IpAddr::V6(_) => Err(ipv4_only()),
         },
@@ -113,6 +121,23 @@ async fn read_reply<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<[u8; 6]> {
     Ok(tail)
 }
 
+#[derive(Default)]
+struct CloseWake {
+    send: AtomicWaker,
+    recv: AtomicWaker,
+}
+
+impl CloseWake {
+    fn wake_all(&self) {
+        self.send.wake();
+        self.recv.wake();
+    }
+}
+
+fn closed_error() -> io::Error {
+    io::ErrorKind::BrokenPipe.into()
+}
+
 struct Leigod {
     info: OutboundInfo,
     link: Link,
@@ -120,7 +145,7 @@ struct Leigod {
     username: String,
     password: String,
     checksum: u8,
-    sessions: Mutex<Vec<Weak<LeigodSession>>>,
+    sessions: Arc<Mutex<Vec<Weak<LeigodSession>>>>,
 }
 
 impl Leigod {
@@ -210,7 +235,9 @@ impl Outbound for Leigod {
         let node_ip = self.server_ip(cx, control.peer_addr()).await?;
         let relay = SocketAddr::new(node_ip, port);
         let closed = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(CloseWake::default());
         let flag = closed.clone();
+        let wake_task = wake.clone();
         let task = self.link.tasks().spawn(async move {
             let mut sink = [0u8; 64];
             loop {
@@ -219,10 +246,11 @@ impl Outbound for Leigod {
                     Ok(_) => {}
                 }
             }
-            flag.store(true, Ordering::Relaxed);
+            flag.store(true, Ordering::Release);
+            wake_task.wake_all();
         });
         let abort = task.abort_handle();
-        let watch = Watch::new(closed, task);
+        let watch = Watch::new(closed.clone(), task);
         let relay = UdpRelay::open(
             &self.link.egress,
             cx,
@@ -231,7 +259,14 @@ impl Outbound for Leigod {
             Some(watch),
         )
         .await?;
-        let session = Arc::new(LeigodSession { relay, abort });
+        let session = Arc::new_cyclic(|self_ref| LeigodSession {
+            relay,
+            abort,
+            closed,
+            wake,
+            sessions: Arc::clone(&self.sessions),
+            self_ref: self_ref.clone(),
+        });
         let mut sessions = lock(&self.sessions);
         sessions.retain(|weak| weak.strong_count() > 0);
         sessions.push(Arc::downgrade(&session));
@@ -246,10 +281,7 @@ impl Outbound for Leigod {
                 .resolver
                 .lookup_via(host, IpVersion::Ipv4, cx.initiator, &self.leaf)
                 .await?;
-            let Some(ip) = found.v4.into_iter().find_map(|ip| match ip {
-                IpAddr::V4(ip) => Some(ip),
-                IpAddr::V6(_) => None,
-            }) else {
+            let Some(ip) = ipv4_answer(&found) else {
                 return Err(CoreError::IpNotFound(host.to_string()).into());
             };
             Ok(IpAddr::V4(ip).into())
@@ -276,9 +308,56 @@ impl Outbound for Leigod {
     }
 }
 
+#[cfg(test)]
+impl Leigod {
+    fn session_count(&self) -> usize {
+        lock(&self.sessions).len()
+    }
+}
+
 struct LeigodSession {
     relay: UdpRelay<LeigodUdp>,
     abort: AbortHandle,
+    closed: Arc<AtomicBool>,
+    wake: Arc<CloseWake>,
+    sessions: Arc<Mutex<Vec<Weak<LeigodSession>>>>,
+    self_ref: Weak<LeigodSession>,
+}
+
+impl LeigodSession {
+    fn settle<T>(
+        &self,
+        slot: &AtomicWaker,
+        cx: &Context<'_>,
+        poll: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match poll {
+            Poll::Pending => {
+                slot.register(cx.waker());
+                if self.closed.load(Ordering::Acquire) {
+                    let _ = slot.take();
+                    Poll::Ready(Err(closed_error()))
+                } else {
+                    Poll::Pending
+                }
+            }
+            ready => {
+                let _ = slot.take();
+                ready
+            }
+        }
+    }
+
+    fn detach(&self) {
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|weak| weak.strong_count() > 0 && !weak.ptr_eq(&self.self_ref));
+    }
+}
+
+impl Drop for LeigodSession {
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 impl PacketSession for LeigodSession {
@@ -288,11 +367,19 @@ impl PacketSession for LeigodSession {
         pkt: &mut PacketBuf,
         dst: &Address,
     ) -> Poll<io::Result<()>> {
-        self.relay.poll_send(cx, pkt, dst)
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(closed_error()));
+        }
+        let poll = self.relay.poll_send(cx, pkt, dst);
+        self.settle(&self.wake.send, cx, poll)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
-        self.relay.poll_recv(cx, buf)
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(closed_error()));
+        }
+        let poll = self.relay.poll_recv(cx, buf);
+        self.settle(&self.wake.recv, cx, poll)
     }
 
     fn recv_batches(&self) -> bool {
@@ -304,7 +391,11 @@ impl PacketSession for LeigodSession {
         cx: &mut Context<'_>,
         batch: &mut concord_common::RecvBatch,
     ) -> Poll<io::Result<()>> {
-        self.relay.poll_recv_batch(cx, batch)
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(closed_error()));
+        }
+        let poll = self.relay.poll_recv_batch(cx, batch);
+        self.settle(&self.wake.recv, cx, poll)
     }
 
     fn next_recv_len(&self) -> io::Result<usize> {
@@ -314,6 +405,9 @@ impl PacketSession for LeigodSession {
     fn close(&self) {
         self.relay.close();
         self.abort.abort();
+        self.closed.store(true, Ordering::Release);
+        self.wake.wake_all();
+        self.detach();
     }
 
     fn batches(&self) -> bool {
@@ -325,7 +419,11 @@ impl PacketSession for LeigodSession {
         cx: &mut Context<'_>,
         batch: &[concord_common::Datagram<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.relay.poll_send_batch(cx, batch)
+        if self.closed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(closed_error()));
+        }
+        let poll = self.relay.poll_send_batch(cx, batch);
+        self.settle(&self.wake.send, cx, poll)
     }
 }
 
@@ -587,11 +685,11 @@ impl AsyncWrite for XorWrite {
     }
 }
 
-pub(crate) fn build(
+fn build_leigod(
     def: &ProxyDef,
     opts: &LeigodOpts,
     ctx: &BuildCtx,
-) -> Result<Arc<dyn Outbound>, BuildError> {
+) -> Result<Arc<Leigod>, BuildError> {
     if opts.username.is_empty() || opts.username.len() > 255 {
         return Err(BuildError::invalid(
             "leigod: 'username' must be 1 to 255 bytes",
@@ -624,6 +722,14 @@ pub(crate) fn build(
         username: opts.username.clone(),
         password: opts.password.clone(),
         checksum,
-        sessions: Mutex::new(Vec::new()),
+        sessions: Arc::new(Mutex::new(Vec::new())),
     }))
+}
+
+pub(crate) fn build(
+    def: &ProxyDef,
+    opts: &LeigodOpts,
+    ctx: &BuildCtx,
+) -> Result<Arc<dyn Outbound>, BuildError> {
+    build_leigod(def, opts, ctx).map(|node| node as Arc<dyn Outbound>)
 }
